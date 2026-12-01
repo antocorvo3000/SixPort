@@ -103,6 +103,7 @@ pub(crate) fn merge(
         let mut repaired = 0;
         if failed.is_empty() {
             crate::descriptor::host::remapped(address, gpu.len());
+            crate::watch::tell_aliases(address, gpu.len(), crate::descriptor::host::remapped);
             if taken() && aliases.as_slice() == [block] && shadow.take_landing(block, previous, now)
             {
                 TAKEN.fetch_add(1, Relaxed);

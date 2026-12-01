@@ -1,5 +1,4 @@
-//! Precompiled console pipeline creation (`0x1c8` graphics, `0x218` compute),
-//! behind `VICTORY_PRECOMPILED_PIPELINES=1` (off by default).
+//! Precompiled console pipeline creation (`0x1c8` graphics, `0x218` compute).
 //!
 //! Resolves each stage's native GFX10 program to its DXBC shader container by
 //! the 24-byte `program_id` prefix, rebuilds the graphics state from metadata
@@ -73,15 +72,33 @@ pub(crate) struct PrecompiledComputeDesc {
 }
 const _: () = assert!(size_of::<PrecompiledComputeDesc>() == 0x60);
 
-/// `VICTORY_PRECOMPILED_PIPELINES=1`: resolve `0x1c8` and `0x218` instead of
-/// returning `E_NOTIMPL`. Off by default.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_from(std::env::var_os("VICTORY_PRECOMPILED_PIPELINES").as_deref()))
+#[cfg(test)]
+thread_local! {
+    static ON_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-fn enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+/// Runs `f` with precompiled creation forced on or off for this thread.
+#[cfg(test)]
+fn with_precompiled_for_test<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ON_IN_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ON_IN_TEST.with(|c| c.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether device methods `0x1c8` and `0x218` resolve a serialized pipeline.
+/// They do. A test can turn that off for its thread.
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = ON_IN_TEST.with(|c| c.get()) {
+        return enabled;
+    }
+    true
 }
 
 static TITLE_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -883,26 +900,35 @@ mod tests {
     }
 
     #[test]
-    fn switch_defaults_off_and_leaves_unknown_pipeline_unchanged() {
-        use std::ffi::OsStr;
-        assert!(!enabled_from(None));
-        assert!(!enabled_from(Some(OsStr::new("0"))));
-        assert!(enabled_from(Some(OsStr::new("1"))));
-        assert!(!on());
+    fn resolves_by_default_and_the_off_path_still_refuses() {
+        assert!(on());
+        with_precompiled_for_test(false, || {
+            assert!(!on());
+            let mut out = 0x1234usize as This;
+            assert_eq!(
+                create_graphics_precompiled(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &PIPELINE_IIDS[0],
+                    &mut out
+                ),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
 
-        let mut out = 0x1234usize as This;
-        assert_eq!(
-            create_graphics_precompiled(std::ptr::null(), std::ptr::null(), &PIPELINE_IIDS[0], &mut out),
-            E_NOTIMPL
-        );
-        assert!(out.is_null());
-
-        out = 0x5678usize as This;
-        assert_eq!(
-            create_compute_precompiled(std::ptr::null(), std::ptr::null(), &PIPELINE_IIDS[0], &mut out),
-            E_NOTIMPL
-        );
-        assert!(out.is_null());
+            out = 0x5678usize as This;
+            assert_eq!(
+                create_compute_precompiled(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &PIPELINE_IIDS[0],
+                    &mut out
+                ),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
+        });
+        assert!(on());
     }
 
     /// Logged 0x218 words from `gioca.err` / `load-pipex.md` (calls=1, 2, 3, 2048).

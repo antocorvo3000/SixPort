@@ -189,7 +189,13 @@ impl IntervalSet {
     }
 
     pub(super) fn overlaps(&self, start: usize, end: usize) -> bool {
-        if start >= end || self.spans.is_empty() {
+        if start >= end {
+            return false;
+        }
+        let (Some(&(first, _)), Some(&(_, last))) = (self.spans.first(), self.spans.last()) else {
+            return false;
+        };
+        if end <= first || start >= last {
             return false;
         }
         let idx = self.spans.partition_point(|&(a, _)| a < end);
@@ -200,12 +206,29 @@ impl IntervalSet {
         if start >= end {
             return;
         }
+        if self.spans.last().is_none_or(|&(_, b)| start >= b) {
+            self.spans.push((start, end));
+            return;
+        }
         let idx = self.spans.partition_point(|&(a, _)| a < start);
         self.spans.insert(idx, (start, end));
     }
 
     pub(super) fn insert_merged(&mut self, start: usize, end: usize) {
         if start >= end {
+            return;
+        }
+        if let Some(last) = self.spans.last_mut() {
+            if start > last.1 {
+                self.spans.push((start, end));
+                return;
+            }
+            if start >= last.0 {
+                last.1 = last.1.max(end);
+                return;
+            }
+        } else {
+            self.spans.push((start, end));
             return;
         }
         let mut idx = self.spans.partition_point(|&(a, _)| a < start);

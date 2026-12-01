@@ -202,7 +202,130 @@ fn sync_on() -> bool {
 /// starts its scan on the submitting thread, after the submission arrives.
 #[cfg(windows)]
 fn sync_aside() -> bool {
-    sync_on() && !mirror_apply_joined() && crate::port_journal::on()
+    sync_on() && (!mirror_apply_joined() || joined_early_trial()) && crate::port_journal::on()
+}
+
+/// `VICTORY_JOINED_EARLY_TRIAL=1` (off by default, for game trials only):
+/// with `VICTORY_HEAP_SYNC_EARLY=1` the joined apply also runs on the
+/// heap-sync thread. It lost the card in 2 of 4 runs (kl243, kl245); the
+/// trials look for the part responsible.
+#[cfg(windows)]
+fn joined_early_trial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::port_journal::early() && std::env::var_os("VICTORY_JOINED_EARLY_TRIAL").is_some_and(|v| v == "1")
+    })
+}
+
+/// `VICTORY_HEAP_SYNC_AHEAD=1` (off by default): the heap-sync thread
+/// mirrors what was written while no round is asked (see its loop).
+#[cfg(windows)]
+pub(crate) fn sync_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HEAP_SYNC_WIDE=1` (off by default). Safe slots of one round are
+/// applied on several threads. A placed texture, which can clear slots on
+/// other pages, stays on the calling thread in source order.
+#[cfg(windows)]
+pub(crate) fn heap_sync_wide() -> bool {
+    #[cfg(test)]
+    if let Some(on) = host::wide_override() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| heap_sync_wide_from(std::env::var("VICTORY_HEAP_SYNC_WIDE").ok().as_deref()))
+}
+
+#[cfg(windows)]
+fn heap_sync_wide_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Threads for [`heap_sync_wide`]. `VICTORY_HEAP_SYNC_WIDE_THREADS` overrides
+/// the default of a quarter of the machine, clamped to 1..=6. `1` keeps the
+/// apply on the calling thread.
+#[cfg(windows)]
+pub(crate) fn heap_sync_wide_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_SYNC_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() / 4)
+                    .unwrap_or(2)
+            })
+            .clamp(1, 6)
+    })
+}
+
+/// With `VICTORY_HEAP_SYNC_EARLY=1`: held by the submitting lane from the
+/// end of its wait for a submission's round until that submission is sent,
+/// and by the heap-sync thread over each round. A round that ran while the
+/// lane prepared a submission changed host heap slots and their kept
+/// resources under it, and the card stopped responding a few minutes into
+/// the game; with the gate rounds run only while the lane is between
+/// submissions (waiting for the title or the card).
+#[cfg(windows)]
+static PREP_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether [`PREP_GATE`] is used: with rounds ahead only (a gate alone did
+/// not keep the card from hanging with them, kl252, and the early rounds
+/// without it are left as they were).
+#[cfg(windows)]
+pub(crate) fn prep_gated() -> bool {
+    crate::port_journal::early() && sync_ahead()
+}
+
+#[cfg(windows)]
+pub(crate) fn prep_gate() -> std::sync::MutexGuard<'static, ()> {
+    PREP_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Rounds ahead not run because the lane held [`PREP_GATE`], for the frame line.
+#[cfg(windows)]
+pub(crate) static AHEAD_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Uncounted rounds run ahead ([`sync_ahead`]), for the frame line.
+#[cfg(windows)]
+pub(crate) static AHEAD_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundKind {
+    Direct,
+    Ahead,
+    Counted,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static ROUND_KIND: std::cell::Cell<RoundKind> = const { std::cell::Cell::new(RoundKind::Direct) };
+}
+
+#[cfg(windows)]
+pub(crate) fn is_ahead_round() -> bool {
+    ROUND_KIND.with(|k| k.get() == RoundKind::Ahead)
+}
+
+#[cfg(windows)]
+pub(crate) fn with_round_kind<T>(kind: RoundKind, f: impl FnOnce() -> T) -> T {
+    struct Reset(RoundKind);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ROUND_KIND.with(|k| k.set(self.0));
+        }
+    }
+    let prev = ROUND_KIND.with(|k| {
+        let prev = k.get();
+        k.set(kind);
+        prev
+    });
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Background heap-sync rounds: `(asked, done)`.
@@ -227,6 +350,8 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         let made = std::thread::Builder::new()
             .name("victory-heap-sync".into())
             .spawn(|| {
+                // The lane waits for this thread's rounds.
+                crate::shadow::fast_host_thread(2);
                 let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
                 /// Marks the round done even if `sync_heaps` unwinds.
                 struct Over;
@@ -239,11 +364,44 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 loop {
                     let mut r = rounds();
                     while r.0 == r.1 {
-                        r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                        if !sync_ahead() {
+                            r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        // `VICTORY_HEAP_SYNC_AHEAD=1`: with no round asked,
+                        // what the title has written to its heaps so far is
+                        // mirrored now, uncounted, so the round a submission
+                        // waits for finds little left. That round still
+                        // begins after it was asked: one asked meanwhile
+                        // waits for this one to end.
+                        let (g, waited) = SYNC_ROUNDS
+                            .1
+                            .wait_timeout(r, std::time::Duration::from_millis(1))
+                            .unwrap_or_else(|e| e.into_inner());
+                        r = g;
+                        if waited.timed_out() && r.0 == r.1 {
+                            drop(r);
+                            // Only while the lane is between submissions.
+                            match PREP_GATE.try_lock() {
+                                Ok(_gate) => {
+                                    let _ = std::panic::catch_unwind(|| {
+                                        with_round_kind(RoundKind::Ahead, sync_heaps);
+                                    });
+                                    AHEAD_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    AHEAD_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            r = rounds();
+                        }
                     }
                     drop(r);
                     let _over = Over;
-                    let _ = std::panic::catch_unwind(sync_heaps);
+                    let _gate = prep_gated().then(prep_gate);
+                    let _ = std::panic::catch_unwind(|| {
+                        with_round_kind(RoundKind::Counted, sync_heaps);
+                    });
                 }
             });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -452,6 +610,24 @@ fn sync_heaps_with(
         }
         let mut lean = parallel.then(host::lean::Work::new);
         let views = heap.desc.kind == VIEWS_KIND;
+        let round = ROUND_KIND.with(|k| k.get());
+        let mut ahead_batch = Vec::new();
+        let mut record_ahead_slot = |index, handle, record: &[u8]| {
+            if let Some(ac) = &host.ahead_check {
+                match round {
+                    RoundKind::Ahead => ac.record(host, index, handle, record),
+                    RoundKind::Counted => ac.note_counted(index),
+                    RoundKind::Direct => {}
+                }
+            }
+            if let Some(af) = &host.ahead_fix {
+                match round {
+                    RoundKind::Ahead => af.push_raw(host, index, handle, record, &mut ahead_batch),
+                    RoundKind::Counted => af.note_counted(index),
+                    RoundKind::Direct => {}
+                }
+            }
+        };
         visit_heap_reads(&parts, page_bytes, port && batch_heap_reads(), crate::host::read_into, |parts, base, bytes| {
             use crate::record_timing::{Scope, Stage};
             let _mirror = Scope::begin(Stage::HeapSyncMirror);
@@ -464,6 +640,7 @@ fn sync_heaps_with(
             }
             let part_slots = |from, to| changed_slots(from, to, start as usize, step, mirrored_count);
             let mut did_mirror = |index, handle, record: &[u8], audit_this| {
+                record_ahead_slot(index, handle, record);
                 if audit_this {
                     let view = views && record.starts_with(&VIEW_TAG.to_le_bytes());
                     if batch || parallel {
@@ -535,12 +712,28 @@ fn sync_heaps_with(
             }
         });
         if let Some(work) = lean {
-            let mut no_audit = |_, _, _: &[u8], check: bool| debug_assert!(!check);
+            let mut no_audit = |index, handle, record: &[u8], check: bool| {
+                debug_assert!(!check);
+                record_ahead_slot(index, handle, record);
+            };
             *mirrored += if views {
                 work.finish::<32>(host, &mut no_audit)
             } else {
                 work.finish::<16>(host, &mut no_audit)
             };
+        }
+        if round == RoundKind::Ahead
+            && let Some(af) = &host.ahead_fix
+        {
+            af.record_batch(host, &mut ahead_batch);
+        }
+        if round == RoundKind::Counted {
+            if let Some(af) = &host.ahead_fix {
+                let _ = af.validate_counted(host);
+            }
+            if let Some(ac) = &host.ahead_check {
+                let _ = ac.check_counted(host);
+            }
         }
     }
 }
@@ -647,6 +840,8 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
     crate::draw::in_place_indirect_line(frames);
+    host::ahead_fix::line(frames);
+    host::ahead_check::line(frames);
     use std::sync::atomic::Ordering::Relaxed;
     let [same_bytes, same_target, same_shape, writes, fallback, parallel] = host::lean::take_counts();
     if same_bytes | same_target | same_shape | writes | fallback != 0 {
@@ -655,6 +850,16 @@ pub(crate) fn sync_line(frames: f64) {
              {:.0} slot updates ({:.0} in parallel ranges), {:.0} ordinary applies",
             same_bytes as f64 / frames, same_target as f64 / frames, same_shape as f64 / frames,
             writes as f64 / frames, parallel as f64 / frames, fallback as f64 / frames,
+        );
+    }
+    let wide_slots = host::HEAP_SYNC_WIDE_SLOTS.swap(0, Relaxed);
+    let wide_barriers = host::HEAP_SYNC_WIDE_BARRIERS.swap(0, Relaxed);
+    if wide_slots | wide_barriers != 0 {
+        tracing::info!(
+            "heap sync wide (VICTORY_HEAP_SYNC_WIDE=1) per frame: {:.0} slots applied on the wide threads, \
+             {:.0} placed-texture slots left in source order",
+            wide_slots as f64 / frames,
+            wide_barriers as f64 / frames,
         );
     }
     let [nulls, samplers] = host::MIRROR_TEMPLATE_HITS.each_ref().map(|hits| hits.swap(0, Relaxed));

@@ -723,6 +723,7 @@ fn create_descriptor_heap(
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })?;
+        crate::card_ledger::watch_views(&heap);
         Ok((heap, device.GetDescriptorHandleIncrementSize(kind)))
     }
 }
@@ -758,7 +759,9 @@ fn uav_buffer_on(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D
             &mut buffer,
         )?;
     }
-    buffer.ok_or_else(windows::core::Error::empty)
+    let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+    crate::card_ledger::watch_committed(&buffer, crate::card_ledger::AMBIENT);
+    Ok(buffer)
 }
 
 fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {

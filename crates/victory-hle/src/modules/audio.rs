@@ -306,9 +306,15 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
 // and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+// The overlap buffer (word 8) carries a voice's decoder state from one
+// context to the next: titles copy it between consecutive contexts of one
+// voice. The hardware's own bytes there are not ours to make, so a context
+// disabled with a decoder leaves a mark in its overlap buffer and its
+// decoder is kept under that mark ([`seam_keep`]); a context enabled with
+// the mark in its overlap buffer (copied there by the title) goes on with
+// that decoder ([`seam_take`]), so the first frame of a context overlaps
+// the last of the one before instead of starting cold (a click at every
+// seam). Any other overlap buffer (zeroed for a new sound) starts cold.
 
 use victory_formats::xma;
 
@@ -317,6 +323,46 @@ const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
 const DISABLE_XMAS: u32 = 8;
 const ADVANCE_XMA_READ: u32 = 18;
+
+/// The mark a disabled context leaves in its overlap buffer, then the number
+/// its decoder is kept under ([`SEAMS`]).
+const SEAM_MARK: [u8; 8] = *b"VXMASEAM";
+const SEAM_BYTES: usize = 16;
+/// Decoders kept for a context to come at most: the oldest go first.
+const SEAMS_KEPT: usize = 512;
+
+/// Decoders of disabled contexts by the number their mark carries, and the
+/// next number.
+static SEAMS: Mutex<(u64, std::collections::BTreeMap<u64, xma::Decoder>)> =
+    Mutex::new((1, std::collections::BTreeMap::new()));
+
+/// Keeps `decoder` and leaves its mark in `overlap` (a disabled context's
+/// overlap buffer).
+fn seam_keep(overlap: &mut [u8], decoder: xma::Decoder) {
+    if overlap.len() < SEAM_BYTES {
+        return;
+    }
+    let mut seams = lock(&SEAMS);
+    let id = seams.0;
+    seams.0 += 1;
+    seams.1.insert(id, decoder);
+    while seams.1.len() > SEAMS_KEPT {
+        seams.1.pop_first();
+    }
+    overlap[..8].copy_from_slice(&SEAM_MARK);
+    overlap[8..SEAM_BYTES].copy_from_slice(&id.to_le_bytes());
+}
+
+/// The decoder whose mark lies in `overlap` (an enabled context's overlap
+/// buffer), if it is kept and has `channels`; taken, and the mark cleared.
+fn seam_take(overlap: &mut [u8], channels: usize) -> Option<xma::Decoder> {
+    if overlap.len() < SEAM_BYTES || overlap[..8] != SEAM_MARK {
+        return None;
+    }
+    let id = u64::from_le_bytes(overlap[8..SEAM_BYTES].try_into().ok()?);
+    overlap[..SEAM_BYTES].fill(0);
+    lock(&SEAMS).1.remove(&id).filter(|decoder| decoder.channels() == channels)
+}
 
 const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
@@ -422,8 +468,9 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let decoder = heap_bytes(context.get(8), SEAM_BYTES).and_then(|overlap| seam_take(overlap, context.channels()));
         *slot = Some(Voice {
-            decoder: None,
+            decoder,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -447,9 +494,14 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let Some(mut voice) = lock(&self.voices[index as usize]).take() else {
             return;
         };
+        if let Some(decoder) = voice.decoder.take()
+            && let Some(overlap) = heap_bytes(context.get(8), SEAM_BYTES)
+        {
+            seam_keep(overlap, decoder);
+        }
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -920,6 +972,33 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_voices_decoder_goes_on_in_the_context_its_overlap_buffer_is_copied_to() {
+        let mut first = [0u8; 64];
+        let decoder = xma::Decoder::new(2, 48_000);
+        seam_keep(&mut first, decoder);
+        assert_eq!(first[..8], SEAM_MARK);
+        // The title copies the overlap buffer to the next context of the voice.
+        let mut next = first;
+        let taken = seam_take(&mut next, 2).expect("the decoder goes on");
+        assert_eq!(taken.channels(), 2);
+        assert!(next[..SEAM_BYTES].iter().all(|&b| b == 0), "the mark is cleared once taken");
+        // Taken once: a second copy of the same mark starts cold.
+        let mut again = first;
+        assert!(seam_take(&mut again, 2).is_none());
+        // A zeroed overlap buffer (a new sound) starts cold; so does another
+        // channel count.
+        assert!(seam_take(&mut [0u8; 64], 2).is_none());
+        let mut mono = [0u8; 64];
+        seam_keep(&mut mono, xma::Decoder::new(1, 48_000));
+        assert!(seam_take(&mut mono, 2).is_none());
+        // Too small to hold a mark: nothing kept or taken.
+        let mut small = [0u8; 8];
+        seam_keep(&mut small, xma::Decoder::new(2, 48_000));
+        assert_eq!(small, [0u8; 8]);
+    }
+
     use super::*;
 
     #[test]

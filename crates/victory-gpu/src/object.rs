@@ -324,6 +324,59 @@ fn caller() -> String {
     String::new()
 }
 
+/// The modules of the first frames up the stack that are not ours, as
+/// `name+offset`, innermost first: who called into us.
+#[inline(never)]
+pub(crate) fn calling_modules(most: usize) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleFileNameW, GetModuleHandleExW,
+        };
+        let mut frames = [std::ptr::null_mut(); 32];
+        // SAFETY: room for 32 frames.
+        let n = unsafe { RtlCaptureStackBackTrace(1, 32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let mut ours = std::ptr::null_mut();
+        // SAFETY: looks up the module holding this function, no reference.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                calling_modules as *const u16,
+                &mut ours,
+            )
+        };
+        let mut out = Vec::new();
+        for &frame in &frames[..n] {
+            let mut module = std::ptr::null_mut();
+            // SAFETY: as above.
+            let found = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    frame as *const u16,
+                    &mut module,
+                )
+            };
+            if found == 0 || module == ours {
+                continue;
+            }
+            let mut name = [0u16; 260];
+            // SAFETY: a sized buffer for the module's path.
+            let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+            let path = String::from_utf16_lossy(&name[..len]);
+            let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+            out.push(format!("{file}+{:#x}", frame as usize - module as usize));
+            if out.len() >= most {
+                break;
+            }
+        }
+        return out.join(" <- ");
+    }
+    #[cfg(not(windows))]
+    String::new()
+}
+
 /// Accepts and ignores (debug-only settings).
 pub(crate) extern "system" fn ignore() -> HRESULT {
     S_OK

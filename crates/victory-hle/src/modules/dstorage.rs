@@ -299,7 +299,37 @@ impl Io {
 }
 
 fn worker_count() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get())
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    workers_for(std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref(), cpus)
+}
+
+/// `VICTORY_DSTORAGE_WORKERS=<n>` caps the workers (1 to the processor's
+/// threads); unset or not a number, one a processor thread as before.
+fn workers_for(value: Option<&str>, cpus: usize) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map_or(cpus, |n| n.min(cpus))
+}
+
+/// `VICTORY_DSTORAGE_LOW_PRIORITY=1` (off by default): the workers run below
+/// normal priority. While the title plays its opening video it already
+/// streams the world: up to 450 MB/s and 7-10 workers busy decompressing
+/// (kl267), which the console does on its own hardware. Here they share
+/// the processor with the threads that draw the video, which then drops
+/// from 30 to 24-27 frames a second. Below normal, the title's threads go
+/// first and the workers take what is left.
+fn low_priority() -> bool {
+    std::env::var_os("VICTORY_DSTORAGE_LOW_PRIORITY").is_some_and(|v| v == "1")
+}
+
+fn lower_this_thread() {
+    #[cfg(windows)]
+    // SAFETY: the pseudo handle of the calling thread, always valid.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 /// A file as the workers read it: the handle the title opened, and optional
@@ -530,15 +560,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = worker_count();
+        let low = low_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if low {
+                            lower_this_thread();
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, low_priority = low, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -1506,6 +1542,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn workers_are_capped_by_the_switch_and_the_processor() {
+        assert_eq!(workers_for(None, 20), 20);
+        assert_eq!(workers_for(Some("6"), 20), 6);
+        assert_eq!(workers_for(Some("64"), 20), 20);
+        assert_eq!(workers_for(Some("0"), 20), 20);
+        assert_eq!(workers_for(Some("many"), 20), 20);
+    }
     use crate::modules::xgameruntime::method;
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {

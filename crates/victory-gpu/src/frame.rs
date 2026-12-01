@@ -46,14 +46,17 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let interval = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    // The period (how many intervals a frame may take to reach the display:
+    // the processor may run that many less one ahead) and the flags (`0x1`:
+    // above 60 Hz) are said, so the depth the title asked for is known.
+    tracing::info!(?interval, period, flags = format_args!("{flags:#x}"), "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

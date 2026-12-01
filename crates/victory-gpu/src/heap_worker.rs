@@ -326,15 +326,39 @@ fn worker() {
                 // passes of a frame did several, and one pass a wake-up
                 // uploaded a third fewer textures a second (kl60 against
                 // kl56). Up to `PASSES_A_WAKE`, making way when asked.
-                for _ in 0..passes_a_wake() {
+                // With a budget per second, keep passing while that second
+                // still has bytes and slots are due. Off, stop after
+                // `passes_a_wake` as before. Two passes that stage nothing
+                // end the wake, so a slot that counts as uploaded without
+                // bytes cannot spin. `make_way` still yields the pass.
+                let mut passes = 0usize;
+                let mut empty = 0u32;
+                loop {
                     let before = crate::draw::HEAP_TEXTURES.load(Relaxed);
+                    let before_bytes = crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed);
                     {
                         let mut batch = Batch::new(heap);
                         crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host);
                     }
+                    passes += 1;
                     let uploaded = crate::draw::HEAP_TEXTURES.load(Relaxed) > before;
+                    let gained = crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed).wrapping_sub(before_bytes);
                     let due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Relaxed) > 0;
-                    if !uploaded || !due || make_way() {
+                    let seconds = crate::texture::rate::on();
+                    if seconds && gained == 0 {
+                        empty += 1;
+                    } else {
+                        empty = 0;
+                    }
+                    let window_full = seconds
+                        && crate::texture::rate::window_spent(crate::host::now_ms())
+                            >= crate::texture::rate::limit_bytes();
+                    if !uploaded
+                        || !due
+                        || make_way()
+                        || empty >= 2
+                        || !crate::texture::rate::keep_passing(seconds, window_full, passes, passes_a_wake())
+                    {
                         break;
                     }
                 }

@@ -346,16 +346,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Answers a pipeline creation this process is not resolving. The title
+/// calls `0x1c8` and `0x218` (title+0x2477578 and title+0x24800d5) as
+/// `(this, description, interface id, out)`, asks for `ID3D12PipelineState`,
+/// and on success keeps the object `out` names. Those slots resolve the
+/// serialized pipeline. This leaves `out` null and returns `E_NOTIMPL` when
+/// they do not, and the first calls log the description's words and what
+/// its first word points at.
+/// shortcut: answering `S_OK` here without making the pipeline would hand
+/// the title whatever its stack held as an object.
 pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -435,6 +434,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
+    f[55] = pipeline::create_derived_graphics as *const (); // 0x1b8
     f[57] = pipeline::create_graphics_precompiled as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0

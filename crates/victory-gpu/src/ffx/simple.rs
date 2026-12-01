@@ -169,6 +169,7 @@ pub(super) fn record(
         Ok(heap) => heap,
         Err(_) => return false,
     };
+    crate::card_ledger::watch_views(&heap);
     // SAFETY: as above.
     let input_size = unsafe {
         let step = host

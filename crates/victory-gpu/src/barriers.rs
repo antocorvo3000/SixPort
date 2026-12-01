@@ -365,6 +365,57 @@ fn switch(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
+#[cfg(test)]
+thread_local! {
+    static LEAN_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static BUFFERS_STAY_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_lean_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEAN_IN_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LEAN_IN_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_buffers_stay_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUFFERS_STAY_IN_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = BUFFERS_STAY_IN_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// `VICTORY_CARD_BARRIERS_LEAN=1`: turns on buffer state carrying across lists,
+/// per-resource UAV barrier tracking (replacing full card drains when written
+/// resources are known), and expanded single-list indirect clamp batching.
+pub(crate) fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEAN_IN_TEST.with(|c| c.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("VICTORY_CARD_BARRIERS_LEAN"))
+}
+
+pub(crate) fn lean_or(name: &str) -> bool {
+    match std::env::var_os(name) {
+        Some(v) => v == "1",
+        None => lean(),
+    }
+}
+
 /// `VICTORY_GROUP_WAITS=1`: see the module.
 pub(crate) fn group_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -374,7 +425,7 @@ pub(crate) fn group_waits() -> bool {
 /// `VICTORY_GROUP_NARROW=1`: see the module.
 pub(crate) fn group_narrow() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| group_waits() && switch("VICTORY_GROUP_NARROW"))
+    *ON.get_or_init(|| group_waits() && lean_or("VICTORY_GROUP_NARROW"))
 }
 
 /// `VICTORY_WAIT_MERGE=1`: see the module.
@@ -385,8 +436,16 @@ pub(crate) fn wait_merge() -> bool {
 
 /// `VICTORY_BUFFERS_STAY=1`: see the module.
 pub(crate) fn buffers_stay() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BUFFERS_STAY_IN_TEST.with(|c| c.get()) {
+        return on;
+    }
+    #[cfg(test)]
+    if LEAN_IN_TEST.with(|c| c.get()).is_some() {
+        return lean_or("VICTORY_BUFFERS_STAY");
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_BUFFERS_STAY"))
+    *ON.get_or_init(|| lean_or("VICTORY_BUFFERS_STAY"))
 }
 
 /// Whether a wait for every earlier shader write is needed in a list whose
@@ -449,12 +508,28 @@ pub(crate) enum N {
     MixedSplits,
     /// Redundant UAV barriers covered by a global wait in one legacy call.
     LegacyUavCollapsed,
+    /// Barrier group calls replaced with targeted per-resource UAV barriers
+    /// (`VICTORY_CARD_BARRIERS_LEAN=1`), and how many resource UAV barriers
+    /// they emitted.
+    GroupTargeted,
+    TargetedResources,
+    /// Barrier group calls skipped because no tracked UAV write since the
+    /// last wait matched their resources (with all writes known).
+    GroupSkippedWritten,
+    /// Legacy `barrier` calls with buffers narrowed or skipped instead of a
+    /// full wait.
+    LegacyBufferTargeted,
 }
-const COUNTERS: usize = N::LegacyUavCollapsed as usize + 1;
+const COUNTERS: usize = N::LegacyBufferTargeted as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(n: N, by: u64) {
     COUNT[n as usize].fetch_add(by, Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn get(n: N) -> u64 {
+    COUNT[n as usize].load(Relaxed)
 }
 
 /// Counts one call's barriers.
@@ -542,6 +617,15 @@ pub(crate) fn log(frames: f64) {
             n(N::LegacyUavCollapsed),
         );
     }
+    if lean() {
+        tracing::info!(
+            "lean card barriers per frame (VICTORY_CARD_BARRIERS_LEAN=1): {:.0} calls narrowed to {:.0} written resources, {:.0} skipped with no matching UAV writes, {:.0} legacy buffer calls narrowed",
+            n(N::GroupTargeted),
+            n(N::TargetedResources),
+            n(N::GroupSkippedWritten),
+            n(N::LegacyBufferTargeted),
+        );
+    }
 }
 
 /// The transitions between the lists of one submission with
@@ -608,6 +692,51 @@ impl<R: Clone> Carry<R> {
             }
         }
         out.extend(before.into_values().filter(|(_, s)| *s != common).map(|(r, s)| (r, s, common)));
+        for (key, r, last) in lasts {
+            self.by.insert(key, (r, last));
+        }
+        (out, waits)
+    }
+
+    /// [`Carry::list_written`], keeping read-state buffers carried across
+    /// lists that do not name them when `keep_read(key)` holds, and demoting
+    /// unused written buffers to `read_state` instead of `common` when
+    /// `demote_to_read(key)` holds (so subsequent heap or read lists need no
+    /// transition back from `common`).
+    pub(crate) fn list_written_stay(
+        &mut self,
+        firsts: impl Iterator<Item = (usize, R, u32)>,
+        lasts: impl Iterator<Item = (usize, R, u32)>,
+        common: u32,
+        read_state: u32,
+        written: Option<u32>,
+        mut keep_read: impl FnMut(usize) -> bool,
+        mut demote_to_read: impl FnMut(usize) -> bool,
+    ) -> (Vec<(R, u32, u32)>, Vec<R>) {
+        let mut out = Vec::new();
+        let mut waits = Vec::new();
+        let mut before = std::mem::take(&mut self.by);
+        for (key, r, first) in firsts {
+            let from = before.remove(&key).map_or(common, |(_, s)| s);
+            if from != first {
+                out.push((r, from, first));
+            } else if written.is_some_and(|w| w != common && from == w) {
+                waits.push(r);
+            }
+        }
+        for (key, (r, s)) in before {
+            if s == common {
+                continue;
+            }
+            if s == read_state && keep_read(key) {
+                self.by.insert(key, (r, s));
+            } else if written == Some(s) && demote_to_read(key) {
+                out.push((r.clone(), s, read_state));
+                self.by.insert(key, (r, read_state));
+            } else {
+                out.push((r, s, common));
+            }
+        }
         for (key, r, last) in lasts {
             self.by.insert(key, (r, last));
         }
@@ -832,6 +961,74 @@ mod tests {
         // Without the state named, as before: no waits.
         let (_, w) = carry.list_written([(1, 1, WRITE)].into_iter(), [(1, 1, WRITE)].into_iter(), COMMON, None);
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn buffers_stay_resets_cleanly_between_execution_segments() {
+        const COMMON: u32 = 0;
+        const READ: u32 = 1;
+        const WRITE: u32 = 8;
+        let mut carry: Carry<usize> = Carry::default();
+        // Segment 0, list 0: buffer 1 leaves WRITE, buffer 2 leaves READ.
+        let (moves0, waits0) = carry.list_written_stay(
+            [(1, 1, WRITE), (2, 2, READ)].into_iter(),
+            [(1, 1, WRITE), (2, 2, READ)].into_iter(),
+            COMMON,
+            READ,
+            Some(WRITE),
+            |k| k == 1,
+            |_| false,
+        );
+        assert_eq!(moves0, vec![(1, COMMON, WRITE), (2, COMMON, READ)]);
+        assert!(waits0.is_empty());
+        // Segment 0, list 1: uses buffer 3; buffer 2 cannot stay carried (`keep_read(2) == false`),
+        // buffer 1 returns to COMMON (`demote_to_read == false`).
+        let (mut moves1, waits1) = carry.list_written_stay(
+            [(3, 3, READ)].into_iter(),
+            [(3, 3, READ)].into_iter(),
+            COMMON,
+            READ,
+            Some(WRITE),
+            |k| k != 2,
+            |_| false,
+        );
+        moves1.sort_unstable();
+        assert_eq!(moves1, vec![(1, WRITE, COMMON), (2, READ, COMMON), (3, COMMON, READ)]);
+        assert!(waits1.is_empty());
+        // At segment boundary (`ExecuteCommandLists` cut), remaining carried buffers return to COMMON.
+        assert_eq!(carry.end(COMMON), vec![(3, READ, COMMON)]);
+        assert!(carry.end(COMMON).is_empty());
+        // Segment 1 starts fresh from COMMON.
+        let (moves2, waits2) = carry.list_written_stay(
+            [(1, 1, READ)].into_iter(),
+            [(1, 1, READ)].into_iter(),
+            COMMON,
+            READ,
+            Some(WRITE),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(moves2, vec![(1, COMMON, READ)]);
+        assert!(waits2.is_empty());
+        assert_eq!(carry.end(COMMON), vec![(1, READ, COMMON)]);
+    }
+
+    #[test]
+    fn lean_switch_enables_buffers_stay_with_override() {
+        with_lean_for_test(false, || {
+            assert!(!lean());
+            if std::env::var_os("VICTORY_BUFFERS_STAY").is_none() {
+                assert!(!buffers_stay());
+            }
+            with_buffers_stay_for_test(true, || assert!(buffers_stay()));
+        });
+        with_lean_for_test(true, || {
+            assert!(lean());
+            if std::env::var_os("VICTORY_BUFFERS_STAY").is_none() {
+                assert!(buffers_stay());
+            }
+            with_buffers_stay_for_test(false, || assert!(!buffers_stay()));
+        });
     }
 }
 

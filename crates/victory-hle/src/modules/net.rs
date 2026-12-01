@@ -6,7 +6,8 @@
 //! * Connects (also by name, by list, `ConnectEx` from `WSAIoctl`) and
 //!   datagram sends to anything but 127.0.0.0/8 and ::1 fail with
 //!   `WSAENETUNREACH`.
-//! * Forward lookups other than `localhost` and IP literals fail with
+//! * Forward lookups other than `localhost`, this machine's own name and IP
+//!   literals fail with
 //!   `WSAHOST_NOT_FOUND`; reverse lookups of other addresses come back
 //!   numeric, or fail if a name is required, as with no network.
 //! * `WinHttpConnect` to a host that is not loopback fails with
@@ -174,13 +175,16 @@ fn reachable_name(name: Option<String>) -> bool {
     }
 }
 
-/// Names answered without asking the network: none, `localhost`, IP
-/// literals (connecting to one is vetted separately).
+/// Names answered without asking the network: none, `localhost`, this
+/// machine's own name (the host answers it from its interfaces, as a
+/// console answers its own name with no cable; run 282 asked it at start),
+/// IP literals (connecting to one is vetted separately).
 fn resolvable(name: Option<String>) -> bool {
     match name {
         Some(name)
             if !(name.is_empty()
                 || name.eq_ignore_ascii_case("localhost")
+                || own_name(&name)
                 || name.parse::<IpAddr>().is_ok()) =>
         {
             once("network name lookup blocked", name);
@@ -189,6 +193,18 @@ fn resolvable(name: Option<String>) -> bool {
         }
         _ => true,
     }
+}
+
+/// Whether `name` is this machine's own name (`COMPUTERNAME`), with or
+/// without a trailing dot or `.local`.
+fn own_name(name: &str) -> bool {
+    let bare = name.trim_end_matches('.');
+    let bare = bare
+        .len()
+        .checked_sub(6)
+        .filter(|&at| bare.is_char_boundary(at) && bare[at..].eq_ignore_ascii_case(".local"))
+        .map_or(bare, |at| &bare[..at]);
+    std::env::var("COMPUTERNAME").is_ok_and(|own| !own.is_empty() && own.eq_ignore_ascii_case(bare))
 }
 
 /// Reverse lookups ask DNS unless the address is loopback.
@@ -894,6 +910,18 @@ mod tests {
     // TEST-NET-1 (192.0.2.0/24): never routed, and never tried here.
     const AWAY: [u8; 4] = [192, 0, 2, 1];
     const HOME: [u8; 4] = [127, 0, 0, 1];
+
+    #[test]
+    fn this_machines_own_name_resolves_and_others_do_not() {
+        let own = std::env::var("COMPUTERNAME").expect("COMPUTERNAME on Windows");
+        assert!(resolvable(Some(own.clone())));
+        assert!(resolvable(Some(own.to_lowercase())));
+        assert!(resolvable(Some(format!("{own}.local"))));
+        assert!(resolvable(Some(format!("{own}."))));
+        assert!(!resolvable(Some(format!("{own}x"))));
+        assert!(!resolvable(Some("example.com".into())));
+        assert!(resolvable(Some("localhost".into())));
+    }
 
     #[test]
     fn only_loopback_is_reachable() {

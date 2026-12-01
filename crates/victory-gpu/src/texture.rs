@@ -27,6 +27,7 @@ use crate::object::This;
 use crate::texture_store;
 
 pub(crate) mod ahead;
+pub(crate) mod rate;
 pub(crate) mod turns;
 
 pub(crate) fn outline_fix() -> bool {
@@ -957,6 +958,12 @@ impl Drop for Staging {
         let buffer = unsafe { std::mem::ManuallyDrop::take(&mut self.buffer) };
         crate::host::give_upload(buffer, self.data, self.cap);
     }
+}
+
+/// Staging buffers alive and their bytes.
+pub(crate) fn staged_bytes() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed)]
 }
 
 /// For the memory line: staging buffers alive, their bytes, and how many
@@ -2404,6 +2411,12 @@ impl Staging {
         digest: blake3::Hash,
     ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        // A hit copies; a miss never waits for the store. Waiting here
+        // (`VICTORY_TEXTURE_STORE_COPY=1` did) put the CPU detile and the
+        // disk write of every new texture on the submitting thread: in
+        // kl265, with an empty store, textures took 280-650 ms a frame on
+        // the way into the world (1.4-3 fps). The upload detiles on the card
+        // as before and the store fills in the background.
         let Some(linear) = store.load_or_fill(conversion, &self.layout, tiled, digest) else {
             return false;
         };

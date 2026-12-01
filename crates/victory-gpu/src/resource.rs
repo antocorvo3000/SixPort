@@ -1261,8 +1261,9 @@ pub(crate) fn lru_stats() -> [u64; 5] {
 
 #[cfg(windows)]
 struct Hosted {
-    /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
+    /// The host copy (and twin) once made. Taken out again by
+    /// [`let_go_idle`], by [`follow_release`] when the title's memory has
+    /// left it, and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
@@ -1792,6 +1793,44 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 }
 
 /// The host copy of title texture `this` if it is made, without making it
+/// or marking it used (diagnostics).
+#[cfg(windows)]
+pub(crate) fn host_made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    host_made_with_twins(this).map(|(host, _, _)| host)
+}
+
+/// The host copy and any colour/depth-plane twins of title texture `this`
+/// if made, without creating or marking it used (diagnostics).
+#[cfg(windows)]
+pub(crate) fn host_made_with_twins(
+    this: This,
+) -> Option<(
+    std::sync::Arc<HostTexture>,
+    Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    r.host
+        .made
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(host, twin)| {
+            (
+                host.clone(),
+                twin.as_ref().map(|t| t.colour.texture.clone()),
+                twin.as_ref().and_then(|t| t.plane.as_ref().map(|p| p.texture.clone())),
+            )
+        })
+}
+
+/// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_made<'a>(
@@ -1831,16 +1870,33 @@ pub(crate) fn room() -> bool {
     if filled < FLOOR {
         return true;
     }
-    match crate::host::host().and_then(|h| h.video_memory()) {
+    let raw = crate::host::host().and_then(|h| h.video_memory());
+    match card_in_use(raw) {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
+        // used. Past 99 % of the budget by the card's own count, only
+        // while the blocks hold 256 MiB free, where new copies go without
+        // taking more of the card.
         Some([budget, used, ..]) => {
-            used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+            let card_under = raw.is_none_or(|[_, raw_used, ..]| raw_used < budget / 100 * 99)
+                || crate::pool::textures_free() >= 256 << 20;
+            card_under && used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The card's budget and use as the texture queue and the LRU see them:
+/// the free bytes of the texture blocks (`crate::pool::textures_free`) are
+/// not in use for them, since a new copy is placed there and a copy let go
+/// frees a piece there, not card memory.
+#[cfg(windows)]
+fn card_in_use(memory: Option<[u64; 4]>) -> Option<[u64; 4]> {
+    memory.map(|mut m| {
+        m[1] = m[1].saturating_sub(crate::pool::textures_free());
+        m
+    })
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -1872,7 +1928,25 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    if !crate::follow::on() {
+        return most.saturating_sub(targets);
+    }
+    // High water of render-target bytes actually made. Before the first
+    // one the reserve is the fixed ceiling times the square of the render
+    // scale (a quarter of the texels at 0.5). An explicit
+    // `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is already that ceiling, so it is
+    // not scaled again.
+    static HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let high = HIGH.fetch_max(targets, Relaxed).max(targets);
+    static EXPLICIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some()
+    });
+    let scale = if explicit { 1000 } else { crate::follow::scale_thousandths() };
+    crate::follow::targets_room_bytes(most, targets, high, scale)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -1962,7 +2036,10 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
 ///   the card (a host copy alive: no card memory needed; never one; one
 ///   that was let go), with the bytes the last two would need and how
 ///   much of their memory is mapped now;
-/// - the host copies let go, made again and made since the line before.
+/// - the host copies let go, made again and made since the line before;
+/// - every card allocation still alive, by kind, at the size the runtime
+///   gave it, then that total, the card's use and the difference. The
+///   counts above stay on the line and are not added into that total.
 ///
 /// The textures are noted under the table's lock (their memory, their
 /// description, their copy's bytes: about a millisecond for 18,000) and
@@ -2012,6 +2089,16 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let noted_us = began.elapsed().as_micros() as u64;
+    // Copies past the largest at one title address: that address now holds
+    // another placed texture. Counted here, on the frame's thread, from
+    // the copies just noted. The page question is asked in the walk.
+    let (extra_n, extra_bytes) = crate::follow::extra_at_address(
+        copies.iter().map(|&(memory, _, bytes, _, _)| (memory as u64, bytes)),
+    );
+    let [card_bytes, before_bytes, window_bytes] = crate::shadow::card_copy_bytes();
+    let target_bytes = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    let [staged_n, staged_bytes] = crate::texture::staged_bytes();
+    let [fence_n, fence_bytes] = [FOLLOW[2].load(Relaxed), FOLLOW[3].load(Relaxed)];
     let walk = move || {
         fn texels(m: &texture::Mip) -> u64 {
             u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
@@ -2023,7 +2110,13 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let mut c = [0u64; 7];
         // Of the copies: made level by level, and the bytes of their tiles.
         let mut on_demand = [0u64; 2];
+        // Copies whose first page is not committed, and their bytes.
+        let mut page_off = [0u64; 2];
         for &(memory, desc, bytes, by_level, first_level) in &copies {
+            if memory != 0 && !crate::texture::committed(memory as *const u8, 1) {
+                page_off[0] += 1;
+                page_off[1] += bytes;
+            }
             c[0] += 1;
             c[1] += bytes;
             if by_level {
@@ -2113,6 +2206,19 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
         let [let_go, let_go_mb, again, again_mb, made] = [since[0], since[1] >> 20, since[2], since[3] >> 20, since[4]];
         let walk_ms = began.elapsed().as_millis() as u64;
         let [by_level_n, by_level_mb] = [on_demand[0], on_demand[1] >> 20];
+        let [card_mb, before_mb, window_mb, target_mb, staged_mb, fence_mb, page_mb, extra_mb] = [
+            card_bytes >> 20,
+            before_bytes >> 20,
+            window_bytes >> 20,
+            target_bytes >> 20,
+            staged_bytes >> 20,
+            fence_bytes >> 20,
+            page_off[1] >> 20,
+            extra_bytes >> 20,
+        ];
+        let page_n = page_off[0];
+        let used_bytes = video.map_or(0, |v| v[1]);
+        let ledger = crate::card_ledger::account_line(used_bytes, HOST_TEXTURES[0].load(Relaxed));
         tracing::info!(
             "card accounting: room {room}, the card {used_mb} MB in use of a budget of {budget_mb} MB; host copies of textures the title \
              fills: {copies_n} alive {copies_mb} MB, of which {unmapped_mb} MB are levels whose title memory is not mapped ({partly} copies \
@@ -2124,7 +2230,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
              copy was let go ({gone_mb} MB: {gone_whole} all mapped {gone_whole_mb} MB, {gone_part} in part {gone_part_mb} MB mapped, \
              {gone_none} not mapped); since the line before: {let_go} host copies let go {let_go_mb} MB, {again} made again {again_mb} MB, \
              {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own; of the host \
-             copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped)"
+             copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped); \
+             also on the card: title-buffer copies {card_mb} MB, their before twins {before_mb} MB, windows {window_mb} MB, render targets \
+             {target_mb} MB, staging {staged_n} buffers {staged_mb} MB, host copies retired and waiting on a fence {fence_n} ({fence_mb} MB); \
+             of the host copies, {page_n} have a first page that is not mapped ({page_mb} MB) and {extra_n} sit at an address another placed \
+             texture also holds ({extra_mb} MB){ledger}"
         );
         WALKING.store(false, Relaxed);
     };
@@ -2186,11 +2296,17 @@ fn lru_target_pct() -> u64 {
     })
 }
 
+/// Whether the LRU evicts a copy's residency before dropping it
+/// (`VICTORY_TEXTURE_EVICT_RESIDENCY=1`; off by default). In kl272 only
+/// 1,036 of 49,278 evicted copies were made resident again before their
+/// hard drop, and an evicted copy has to be made resident before its last
+/// release (`Drop for HostTexture`), a call that can block the dropping
+/// thread while the copy is paged back. Off, the LRU drops at once.
 #[cfg(windows)]
 fn evict_residency_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_TEXTURE_EVICT_RESIDENCY").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_TEXTURE_EVICT_RESIDENCY").is_some_and(|v| v == "1")
     })
 }
 
@@ -2287,6 +2403,110 @@ fn texture_keep() -> bool {
     *ON.get_or_init(|| texture_keep_from(std::env::var_os("VICTORY_TEXTURE_KEEP").as_deref()))
 }
 
+/// Host copies released because the title's memory stopped being that
+/// texture, and their bytes; of those, how many still wait on a fence,
+/// and their bytes. The waiting pair goes up when a copy is handed to
+/// [`crate::host::retire`] and down when that retire drops it, including
+/// a retire that drops at once.
+#[cfg(windows)]
+static FOLLOW: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Owns a released host copy until [`crate::host::retire`] drops it, and
+/// counts it as waiting on the fence for that long.
+#[cfg(windows)]
+struct FollowHold {
+    /// Kept so the host texture lives until this retire drops.
+    #[allow(dead_code)]
+    host: std::sync::Arc<HostTexture>,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Drop for FollowHold {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = FOLLOW[2].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+        let _ = FOLLOW[3].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(self.bytes)));
+    }
+}
+
+/// The frame line for `VICTORY_FOLLOW_TITLE=1`. `None` with the switch off,
+/// so the frame log stays as it was.
+#[cfg(windows)]
+pub(crate) fn follow_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::follow::on() {
+        return None;
+    }
+    let n = FOLLOW[0].load(Relaxed);
+    let mb = FOLLOW[1].load(Relaxed) >> 20;
+    let waiting = FOLLOW[2].load(Relaxed);
+    let wmb = FOLLOW[3].load(Relaxed) >> 20;
+    Some(format!(
+        "title memory followed (VICTORY_FOLLOW_TITLE=1), since the start: {n} host copies let go ({mb} MB) because the title left their memory, {waiting} still waiting on a fence ({wmb} MB)"
+    ))
+}
+
+/// The title's memory under texture `this` has stopped being that texture
+/// (its pages were unmapped, or a newer view was placed over the span).
+/// A copy a live slot still names, with nothing in flight, stays: clearing
+/// that slot left interior light black. A copy a list or a slot can still
+/// read is retired behind the fence ([`crate::host::retire`]). Anything
+/// else is dropped now. The slot itself is not touched. The next use makes
+/// a new copy from whatever the title has mapped there
+/// ([`hosted`], once `made` is empty).
+///
+/// Does nothing with the switch off, for a buffer, or for a texture the
+/// host renders to or writes.
+#[cfg(windows)]
+pub(crate) fn follow_release(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::follow::on() || this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if !fills(&r.desc) {
+        return;
+    }
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let release = made.as_ref().is_some_and(|(host, _)| {
+            let slot_names = crate::host::references(&host.texture) > 1;
+            let list_in_flight = std::sync::Arc::strong_count(host) > 1 || crate::host::submission_open();
+            crate::follow::release_now(crate::follow::Left {
+                on: true,
+                memory_left: true,
+                slot_names,
+                list_in_flight,
+            })
+        });
+        if !release {
+            return;
+        }
+        r.host.current_id.store(0, Relaxed);
+        crate::texture::unstage(this);
+        made.take()
+    };
+    let Some((host, twin)) = gone else {
+        return;
+    };
+    r.host.gone.store(true, Relaxed);
+    KINDS[2].fetch_add(1, Relaxed);
+    if !host.evicted.load(Relaxed) {
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+    }
+    let bytes = host.bytes;
+    FOLLOW[0].fetch_add(1, Relaxed);
+    FOLLOW[1].fetch_add(bytes, Relaxed);
+    FOLLOW[2].fetch_add(1, Relaxed);
+    FOLLOW[3].fetch_add(bytes, Relaxed);
+    crate::host::retire(FollowHold { host, bytes });
+    if let Some(twin) = twin {
+        crate::host::retire(twin);
+    }
+}
+
 /// Lets go of idle host copies of filled textures:
 /// - Default (`VICTORY_TEXTURE_LRU=1`): frame-based LRU across all filled
 ///   textures unused for `VICTORY_TEXTURE_LRU_FRAMES` (default `60`),
@@ -2303,7 +2523,7 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let memory = card_in_use(crate::host::host().and_then(|h| h.video_memory()));
     let pressure = memory.filter(|m| texture_keep() && m[0] != 0).map(|[budget, used, ..]| {
         let used = used.saturating_add(crate::shadow::card_room_kept()).saturating_add(targets_room_kept());
         crate::host::vram_keep(budget, used)
@@ -2397,17 +2617,42 @@ pub(crate) fn let_go_idle() {
     }
 
     let frame = crate::frame::current();
-    let min_idle_frames = lru_idle_frames();
+    // With the title followed, the LRU is the emergency path: only once the
+    // card, including the reserves, is past the room line, and only for a
+    // texture idle for seconds of wall time. The frame count stays the
+    // floor the planner already requires.
+    let follow = crate::follow::on();
+    let min_idle_frames = if follow { 2 } else { lru_idle_frames() };
     let hard_idle_frames = min_idle_frames.saturating_mul(4).max(240);
     let evict_residency = evict_residency_on();
-    let over_target_bytes = match pressure {
-        Some((_, u64::MAX)) => 0,
-        Some((_, bytes)) => bytes,
-        None => memory.map_or(0, |[budget, used, ..]| {
-            let target = (budget / 100).saturating_mul(lru_target_pct());
+    // The card's own count past 97 % of its budget: what the blocks' free
+    // bytes hid (`card_in_use`) must still not take the card past it, where
+    // the system moves its memory into the PC's (run 274: 14,872 MB of a
+    // budget of 14,781). A copy let go there leaves a piece the next copy
+    // takes, so the blocks stop growing: only as many as the blocks lack
+    // free (run 275 let 1,500 copies go every 5 s and made 800 again with
+    // 3.2 GB of the blocks free, the card's own count unmoved).
+    let raw_over = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, used, ..]| {
+        used.saturating_sub(budget / 100 * 97).saturating_sub(crate::pool::textures_free())
+    });
+    let over_target_bytes = raw_over.max(if follow {
+        memory.map_or(0, |[budget, used, ..]| {
+            let used = used
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept());
+            let target = budget / 100 * room_percent();
             used.saturating_sub(target)
-        }),
-    };
+        })
+    } else {
+        match pressure {
+            Some((_, u64::MAX)) => 0,
+            Some((_, bytes)) => bytes,
+            None => memory.map_or(0, |[budget, used, ..]| {
+                let target = (budget / 100).saturating_mul(lru_target_pct());
+                used.saturating_sub(target)
+            }),
+        }
+    });
 
     // Phase 1: snapshot candidate state under `TEXTURES` -> `r.host.made` without
     // touching descriptor heap locks.
@@ -2429,14 +2674,23 @@ pub(crate) fn let_go_idle() {
             }) {
                 continue;
             }
+            let pinned = std::sync::Arc::strong_count(host) > 1
+                || crate::host::references(&host.texture) > 1;
+            // Wall time, not frames: at 10 fps, 60 frames is six seconds.
+            // A slot that still names the texture is pinned and stays.
+            if follow
+                && (pinned
+                    || !crate::host::long_ago(r.host.used.load(Relaxed), crate::follow::idle_ms(), 0))
+            {
+                continue;
+            }
             out.push(LruCandidate {
                 at,
                 host_id: host.id,
                 raw: windows::core::Interface::as_raw(&host.texture) as usize,
                 last_bound_frame: r.host.last_bound_frame.load(Relaxed),
                 bytes: host.bytes,
-                pinned: std::sync::Arc::strong_count(host) > 1
-                    || crate::host::references(&host.texture) > 1,
+                pinned,
                 evicted: host.evicted.load(Relaxed),
                 evicted_frame: host.evicted_frame.load(Relaxed),
                 can_evict: host.tiled.is_none(),
@@ -2954,6 +3208,13 @@ impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
+        // A texture cut from a pool block has no memory of its own: the
+        // block's heap is the card's memory, counted when the block was made.
+        if crate::pool::placed_in_block(&texture) {
+            crate::card_ledger::watch_resource(&texture, crate::card_ledger::PLACED, 0);
+        } else {
+            crate::card_ledger::watch_resource(&texture, crate::card_ledger::HOST_TEXTURE, bytes);
+        }
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2986,6 +3247,8 @@ impl HostTexture {
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        // The reserved texture has no memory. The tile heaps do, counted there.
+        crate::card_ledger::watch_resource(&texture, crate::card_ledger::RESERVED, 0);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HostTexture {
             id: NEXT_HOST_ID.fetch_add(1, Relaxed),
@@ -3013,7 +3276,18 @@ impl Drop for HostTexture {
         use windows::core::Interface;
         crate::host::invalidate_views(self.texture.as_raw() as usize);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
-        if self.evicted.load(Relaxed) {
+        // Released while non-resident, the card keeps the charge. Make it
+        // resident, then the field drop releases this reference. `retire`
+        // has already waited out a submission that was open when this copy
+        // was taken. A slot that still holds its own reference keeps the
+        // resource. If residency cannot be restored, the reference is still
+        // released, and the device stays.
+        if crate::card_ledger::reside_before_release(self.evicted.load(Relaxed)) {
+            if crate::card_ledger::make_resident(&self.texture) {
+                crate::card_ledger::note_resided();
+            } else {
+                crate::card_ledger::note_still_evicted();
+            }
             EVICTED_VRAM.fetch_sub(self.bytes, Relaxed);
         } else {
             HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);

@@ -956,6 +956,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list_for_barriers(this)
         && !barriers.is_null()
     {
+        use windows::core::Interface;
         if count > 0 {
             synced_for_barriers(this);
         }
@@ -965,16 +966,54 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) && list.wait_all_needed()
-        {
-            host.push(UAV_BARRIER);
-            crate::barriers::add(crate::barriers::N::BufferAll, 1);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        let buffer_targets: Vec<This> = barriers
+            .iter()
+            .filter(|b| b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some())
+            .map(|b| b.first)
+            .collect();
+        let mut _targeted_keep = Vec::new();
+        if crate::barriers::lean() {
+            let cleared: Vec<usize> = host
+                .iter()
+                .filter_map(|b| (b.kind == 2 && !b.first.is_null()).then_some(b.first as usize))
+                .collect();
+            let has_global = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+            list.clear_uav_write_keys(&cleared, has_global);
+            if !buffer_targets.is_empty() {
+                match list.resolve_legacy_buffer_barrier(&buffer_targets) {
+                    crate::host::GroupWaitAction::None => {
+                        crate::barriers::add(crate::barriers::N::LegacyBufferTargeted, 1);
+                    }
+                    crate::host::GroupWaitAction::Targeted(resources) => {
+                        crate::barriers::add(crate::barriers::N::LegacyBufferTargeted, 1);
+                        crate::barriers::add(crate::barriers::N::TargetedResources, resources.len() as u64);
+                        for r in &resources {
+                            host.push(Barrier {
+                                first: r.as_raw().cast_const().cast(),
+                                ..UAV_BARRIER
+                            });
+                        }
+                        _targeted_keep = resources;
+                    }
+                    crate::host::GroupWaitAction::Global => {
+                        if list.wait_all_needed() {
+                            host.push(UAV_BARRIER);
+                            crate::barriers::add(crate::barriers::N::BufferAll, 1);
+                            #[cfg(feature = "diagnostics")]
+                            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if !buffer_targets.is_empty() && list.wait_all_needed() {
+                host.push(UAV_BARRIER);
+                crate::barriers::add(crate::barriers::N::BufferAll, 1);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
         }
         if !host.is_empty() {
             if collapse_global_uav() {
@@ -2554,6 +2593,46 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // SAFETY: the title passes `count` groups and their barriers.
         let read = unsafe { crate::barriers::read(count, groups) };
         crate::barriers::count(read.as_deref());
+        if crate::barriers::lean() && !crate::barriers::group_stages() {
+            match list.resolve_barrier_groups(read.as_deref()) {
+                crate::host::GroupWaitAction::None => {
+                    let any_wait = read
+                        .as_deref()
+                        .is_some_and(|r| r.iter().any(|b| b.order.waits()));
+                    add(
+                        if any_wait {
+                            N::GroupSkippedWritten
+                        } else {
+                            N::GroupNone
+                        },
+                        1,
+                    );
+                    return;
+                }
+                crate::host::GroupWaitAction::Targeted(resources) => {
+                    add(N::GroupTargeted, 1);
+                    add(N::TargetedResources, resources.len() as u64);
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                        resources.iter().map(crate::host::uav_barrier_on).collect();
+                    list.touch_pass();
+                    // SAFETY: an open list and live host resources held by `list`.
+                    unsafe { list.barriers(&barriers) };
+                    return;
+                }
+                crate::host::GroupWaitAction::Global => {
+                    if !list.wait_all_needed() {
+                        return;
+                    }
+                    add(N::GroupAll, 1);
+                    // SAFETY: the same layout; no resource named.
+                    let barrier =
+                        unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    // SAFETY: an open list.
+                    unsafe { list.barriers(&[barrier]) };
+                    return;
+                }
+            }
+        }
         let wait = if crate::barriers::group_waits() {
             crate::barriers::wait_for(read.as_deref(), crate::barriers::group_narrow())
         } else {

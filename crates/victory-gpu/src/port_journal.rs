@@ -129,6 +129,20 @@ pub(crate) fn heaps_waited(ns: u64, on: bool) {
     STATS[count].fetch_add(1, Relaxed);
 }
 
+fn ahead_rounds() -> u64 {
+    #[cfg(windows)]
+    return crate::descriptor::AHEAD_ROUNDS.swap(0, Relaxed);
+    #[cfg(not(windows))]
+    0
+}
+
+fn ahead_skipped() -> u64 {
+    #[cfg(windows)]
+    return crate::descriptor::AHEAD_SKIPPED.swap(0, Relaxed);
+    #[cfg(not(windows))]
+    0
+}
+
 /// Renderer port #7's line of the frame lines, per frame.
 pub(crate) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
@@ -141,7 +155,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "renderer port 7 (VICTORY_PORT_JOURNAL=1) per frame: heaps' records: the lane waited {on_ms:.2} ms ({:.1} preparings) with \
          the switch, {off_ms:.2} ms ({:.1}) without; {:.1} rounds asked for at the title's submit, {:.1} preparings found theirs \
-         asked earlier, {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory; journal: {}",
+         asked earlier, {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory;          {:.1} rounds ahead ({:.1} skipped while the lane prepared, VICTORY_HEAP_SYNC_AHEAD); journal: {}",
         s[HEAPS_ON] / f,
         s[HEAPS_OFF] / f,
         s[ROUNDS_ASKED] / f,
@@ -149,6 +163,8 @@ pub(crate) fn line(frames: f64) {
         s[LATE_ROUNDS] / f,
         s[NO_MARK] / f,
         s[PREP_WRITES] / f,
+        ahead_rounds() as f64 / f,
+        ahead_skipped() as f64 / f,
         journal.per_frame(f),
     );
 }

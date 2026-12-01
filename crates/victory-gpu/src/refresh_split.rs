@@ -97,6 +97,33 @@ pub(crate) fn guard_answer_queries(questions: u64, since: Option<std::time::Inst
     GUARD_FAST[4].fetch_add(ns(since), Relaxed);
 }
 
+/// Lean guard answer counters (`VICTORY_GUARD_ANSWER_LEAN=1`):
+/// view-ahead hits, view-ahead recorded, clean/absent answered shared,
+/// empty answers with no journal write, shard-noted answers without `journal_mut`,
+/// and 64-block clean words skipped.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum GuardLeanStat {
+    ViewAheadHit = 0,
+    ViewAheadRecorded = 1,
+    SharedAnswered = 2,
+    NoNoteShared = 3,
+    ShardNoted = 4,
+    CleanWordsSkipped = 5,
+}
+
+static GUARD_LEAN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn guard_lean_add(stat: GuardLeanStat, count: u64) {
+    if count != 0 {
+        GUARD_LEAN[stat as usize].fetch_add(count, Relaxed);
+    }
+}
+
+pub(crate) fn take_guard_lean_counts() -> [u64; 6] {
+    GUARD_LEAN.each_ref().map(|a| a.swap(0, Relaxed))
+}
+
 /// Who takes the guards' lock alone (`crate::watch::By`, in its order).
 pub(crate) const ALONE_NAMES: [&str; 8] = [
     "refreshes' askings",
@@ -109,19 +136,34 @@ pub(crate) const ALONE_NAMES: [&str; 8] = [
     "other",
 ];
 
-/// The guards' lock alone by who: takes, ns held, waits, ns waited.
-static ALONE: [[AtomicU64; 4]; 8] = [const { [const { AtomicU64::new(0) }; 4] }; 8];
+/// The guards' lock alone by who: takes, ns held, waits, ns waited,
+/// longest single hold (ns), longest single wait (ns).
+static ALONE: [[AtomicU64; 6]; 8] = [const { [const { AtomicU64::new(0) }; 6] }; 8];
+
+fn raise_max(cell: &AtomicU64, value: u64) {
+    let mut cur = cell.load(Relaxed);
+    while value > cur {
+        match cell.compare_exchange_weak(cur, value, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(seen) => cur = seen,
+        }
+    }
+}
 
 /// The guards' lock alone taken by `by` after waiting since `began`.
 pub(crate) fn alone_waited(by: usize, began: std::time::Instant) {
+    let ns = began.elapsed().as_nanos() as u64;
     ALONE[by][2].fetch_add(1, Relaxed);
-    ALONE[by][3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    ALONE[by][3].fetch_add(ns, Relaxed);
+    raise_max(&ALONE[by][5], ns);
 }
 
 /// The guards' lock alone let go by `by`, held since `since`.
 pub(crate) fn alone_held(by: usize, since: std::time::Instant) {
+    let ns = since.elapsed().as_nanos() as u64;
     ALONE[by][0].fetch_add(1, Relaxed);
-    ALONE[by][1].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    ALONE[by][1].fetch_add(ns, Relaxed);
+    raise_max(&ALONE[by][4], ns);
 }
 
 /// Takings of the guards' lock alone that a shared look spared
@@ -136,23 +178,49 @@ pub(crate) fn alone_spared(by: usize) {
 /// The guards' lock alone per frame by who, for [`line`].
 fn alone_line(frames: f64) -> Option<String> {
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    // One take, over the whole report, not divided by the frame count.
+    let one = |ns: u64| ns as f64 / 1e6;
     let mut parts = Vec::new();
+    let mut best_hold = (0u64, 0usize);
+    let mut best_wait = (0u64, 0usize);
     for (i, name) in ALONE_NAMES.iter().enumerate() {
-        let [n, held, w, waited] = [0, 1, 2, 3].map(|k| ALONE[i][k].swap(0, Relaxed));
+        let [n, held, w, waited, hold_max, wait_max] =
+            [0, 1, 2, 3, 4, 5].map(|k| ALONE[i][k].swap(0, Relaxed));
         let spared = SPARED[i].swap(0, Relaxed);
+        if hold_max > best_hold.0 {
+            best_hold = (hold_max, i);
+        }
+        if wait_max > best_wait.0 {
+            best_wait = (wait_max, i);
+        }
         if n == 0 && spared == 0 {
             continue;
         }
         parts.push(format!(
-            "{name} {:.0} (held {:.2} ms; {:.0} waited {:.2} ms; {:.0} spared)",
+            "{name} {:.0} (held {:.2} ms, longest {:.3} ms; {:.0} waited {:.2} ms, longest {:.3} ms; {:.0} spared)",
             n as f64 / frames,
             ms(held),
+            one(hold_max),
             w as f64 / frames,
             ms(waited),
+            one(wait_max),
             spared as f64 / frames
         ));
     }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = parts.join("; ");
+    if best_hold.0 != 0 || best_wait.0 != 0 {
+        line.push_str(&format!(
+            "; longest single hold {:.3} ms ({}); longest single wait {:.3} ms ({})",
+            one(best_hold.0),
+            ALONE_NAMES[best_hold.1],
+            one(best_wait.0),
+            ALONE_NAMES[best_wait.1],
+        ));
+    }
+    Some(line)
 }
 
 /// Questions to Windows about holes asked with no lock held, and askings
@@ -359,6 +427,7 @@ pub(crate) fn line(frames: f64) {
     let h = HOLES.each_ref().map(|a| a.swap(0, Relaxed));
     let held = HELD_ALONE.each_ref().map(|a| a.swap(0, Relaxed));
     let fast = GUARD_FAST.each_ref().map(|a| a.swap(0, Relaxed));
+    let guard_lean = take_guard_lean_counts();
     if fast[..4].iter().any(|&count| count != 0) {
         tracing::info!(
             "fast guard answers per frame (VICTORY_GUARD_ANSWER_FAST=1): shared {:.0} without Windows, \
@@ -370,11 +439,26 @@ pub(crate) fn line(frames: f64) {
             ms(fast[4]),
         );
     }
+    if crate::watch::guard_answer_lean() || guard_lean.iter().any(|&count| count != 0) {
+        tracing::info!(
+            "guard answers lean per frame (VICTORY_GUARD_ANSWER_LEAN=1): view-ahead {:.1} hits ({:.1} recorded), \
+             shared {:.1}, no-note {:.1}, shard-noted {:.1}, clean 64-block words skipped {:.0}",
+            guard_lean[0] as f64 / f,
+            guard_lean[1] as f64 / f,
+            guard_lean[2] as f64 / f,
+            guard_lean[3] as f64 / f,
+            guard_lean[4] as f64 / f,
+            guard_lean[5] as f64 / f,
+        );
+    }
     if let Some(alone) = alone_line(f) {
         tracing::info!(
             "the guards' lock taken alone per frame by who (spared: a shared look found nothing to change, \
              VICTORY_NOTICES_SHARED=1): {alone}"
         );
+    }
+    if let Some(aside) = crate::watch::fault_aside_line(f) {
+        tracing::info!("{aside}");
     }
     if parts.is_empty() && k[0] == 0 && g[0] == 0 {
         return;

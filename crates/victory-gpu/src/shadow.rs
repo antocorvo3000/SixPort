@@ -89,6 +89,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// `buffer`'s width (`GetDesc`). It does not change for the life of the
+    /// copy; the first ask remembers it so a pass over many views of one
+    /// buffer does not ask the driver again.
+    host_width: OnceLock<u64>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -320,12 +324,28 @@ pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
-    card_room_kept_from(
-        card_limits().1,
+    let used = CARD_BYTES[0].load(Ordering::Relaxed);
+    let refused = CARD_REFUSED[1].load(Ordering::Relaxed);
+    let limit = card_limits().1;
+    if !crate::follow::on() {
+        return card_room_kept_from(limit, used, refused, card_room_cap());
+    }
+    // High water of card copies actually made. Before the first one this
+    // stays 0, and [`crate::follow::card_room_followed`] keeps the whole cap
+    // so the load burst still has its hole.
+    static HIGH: AtomicU64 = AtomicU64::new(0);
+    let high = HIGH.fetch_max(used, Ordering::Relaxed).max(used);
+    crate::follow::card_room_followed(limit, used, refused, high, card_room_cap())
+}
+
+/// Card copies of title buffers, their "before" twins, and window card
+/// sides, in bytes. For the card accounting line.
+pub(crate) fn card_copy_bytes() -> [u64; 3] {
+    [
         CARD_BYTES[0].load(Ordering::Relaxed),
-        CARD_REFUSED[1].load(Ordering::Relaxed),
-        card_room_cap(),
-    )
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+    ]
 }
 
 /// Whether snapshot and card setup skips scanning unchanged card copies,
@@ -2869,6 +2889,49 @@ fn spin_wait(there: impl Fn() -> bool) {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// `VICTORY_HOST_THREADS_FAST=1` (off by default): the host's own worker
+/// threads (the wide pool, the descriptor and other pools, the heap-sync
+/// thread) run above normal priority, at `level` (1 above normal, 2
+/// highest), and the process asks Windows not to slow it for efficiency
+/// (no EcoQoS, so the scheduler keeps its busy threads on the fast cores
+/// of a hybrid CPU). Only where and when threads run changes.
+pub(crate) fn fast_host_thread(level: u8) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_THREADS_FAST").is_some_and(|v| v == "1")) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+            SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        };
+        static PROCESS: std::sync::Once = std::sync::Once::new();
+        PROCESS.call_once(|| {
+            let fast = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            // SAFETY: a plain process setting; `fast` outlives the call.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw const fast).cast(),
+                    size_of_val(&fast) as u32,
+                );
+            }
+        });
+        let priority = if level >= 2 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+    #[cfg(not(windows))]
+    let _ = level;
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
@@ -2889,6 +2952,7 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                fast_host_thread(1);
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -3056,6 +3120,7 @@ impl UnderPool {
         }));
         for i in 1..threads {
             let _ = std::thread::Builder::new().name(format!("{prefix}-{i}")).spawn(move || {
+                fast_host_thread(1);
                 pool.help();
             });
         }
@@ -4289,6 +4354,12 @@ pub(crate) struct StalePrepared {
     pub(crate) unwatched: bool,
 }
 
+pub(crate) enum PendingPrep {
+    NotPending,
+    OutOfRange,
+    Prepared(StalePrepared),
+}
+
 #[derive(Default)]
 struct StaleClean {
     verify_bytes: bool,
@@ -4634,6 +4705,14 @@ impl Shadow {
         self.id
     }
 
+    /// Width of the host buffer, in bytes. The same value `GetDesc` gives.
+    pub(crate) fn host_width(&self) -> u64 {
+        *self.host_width.get_or_init(|| {
+            // SAFETY: the copy owns the buffer for as long as this shadow lives.
+            unsafe { self.buffer.GetDesc() }.Width
+        })
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
@@ -4699,6 +4778,7 @@ impl Shadow {
             card: None,
             window: false,
             place: None,
+            host_width: OnceLock::new(),
         }
     }
 
@@ -5725,6 +5805,43 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         Some(StalePrepared { busy, unwatched })
     }
 
+    pub(crate) fn stale_scan_prepare_if_pending(&self, address: usize, len: usize) -> PendingPrep {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return PendingPrep::NotPending;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return PendingPrep::OutOfRange;
+        }
+        let busy: Vec<(usize, usize)> = pending
+            .iter()
+            .filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to)))
+            .collect();
+        drop(pending);
+        let unwatched = self.watched.load(Ordering::Relaxed) == NOT_WATCHED;
+        PendingPrep::Prepared(StalePrepared { busy, unwatched })
+    }
+
+    pub(crate) fn extend_pending_busy(&self, address: usize, len: usize, out: &mut Vec<(usize, usize)>) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return;
+        }
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return;
+        }
+        for &(a, e) in pending.iter() {
+            if a < to && e > from {
+                out.push((a.max(from), e.min(to)));
+            }
+        }
+    }
+
     pub(crate) fn stale_scan_finish_prepared(
         &self,
         prep: StalePrepared,
@@ -5747,34 +5864,72 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         scan: &mut StaleScan,
     ) -> Vec<(usize, usize)> {
         let to_scan = if lean {
-            let cached = {
-                let clean = self.stale_clean.lock().unwrap_or_else(|e| e.into_inner());
-                if clean.ask == ask && clean.verify_bytes == verify_bytes && !clean.ranges.is_empty() {
-                    clean.ranges.clone()
-                } else {
-                    Vec::new()
-                }
-            };
-            if cached.is_empty() {
-                busy
-            } else {
-                let mut keep = Vec::with_capacity(busy.len());
-                for (a, e) in busy {
-                    let hit = cached
-                        .iter()
-                        .filter(|&&((ca, ce), _)| ca <= a && e <= ce)
-                        .map(|&(_, tick)| tick)
-                        .max();
-                    if let Some(tick) = hit
-                        && !self.card_baseline_pending(a, e)
-                        && crate::watch::range_unchanged_since(a, e, tick).is_some()
-                    {
-                        scan.skipped_ranges += 1;
-                        continue;
+            if crate::host::plan_lean() {
+                let mut hits: Vec<(usize, usize, Option<u64>)> = Vec::new();
+                let has_cached = {
+                    let clean = self.stale_clean.lock().unwrap_or_else(|e| e.into_inner());
+                    if clean.ask == ask && clean.verify_bytes == verify_bytes && !clean.ranges.is_empty() {
+                        hits.reserve(busy.len());
+                        for &(a, e) in &busy {
+                            let hit = clean
+                                .ranges
+                                .iter()
+                                .filter(|&&((ca, ce), _)| ca <= a && e <= ce)
+                                .map(|&(_, tick)| tick)
+                                .max();
+                            hits.push((a, e, hit));
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    keep.push((a, e));
+                };
+                if !has_cached {
+                    busy
+                } else {
+                    let mut keep = Vec::with_capacity(hits.len());
+                    for (a, e, hit) in hits {
+                        if let Some(tick) = hit
+                            && !self.card_baseline_pending(a, e)
+                            && crate::watch::range_unchanged_since(a, e, tick).is_some()
+                        {
+                            scan.skipped_ranges += 1;
+                            continue;
+                        }
+                        keep.push((a, e));
+                    }
+                    keep
                 }
-                keep
+            } else {
+                let cached = {
+                    let clean = self.stale_clean.lock().unwrap_or_else(|e| e.into_inner());
+                    if clean.ask == ask && clean.verify_bytes == verify_bytes && !clean.ranges.is_empty() {
+                        clean.ranges.clone()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if cached.is_empty() {
+                    busy
+                } else {
+                    let mut keep = Vec::with_capacity(busy.len());
+                    for (a, e) in busy {
+                        let hit = cached
+                            .iter()
+                            .filter(|&&((ca, ce), _)| ca <= a && e <= ce)
+                            .map(|&(_, tick)| tick)
+                            .max();
+                        if let Some(tick) = hit
+                            && !self.card_baseline_pending(a, e)
+                            && crate::watch::range_unchanged_since(a, e, tick).is_some()
+                        {
+                            scan.skipped_ranges += 1;
+                            continue;
+                        }
+                        keep.push((a, e));
+                    }
+                    keep
+                }
             }
         } else {
             busy
@@ -6321,11 +6476,14 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            if crate::watch::answer_lean() {
+                return self.update_free_lean(from, to);
+            }
             let asking = crate::record_timing::start();
             // The light refresh (`VICTORY_LIGHT_REFRESH`): nothing of the
             // range was written that the copy does not hold, and the
             // journal says so with nothing asked.
-            if crate::watch::light() && self.nothing_new(from, to) {
+            if (crate::watch::watch_lean() || crate::watch::light()) && self.nothing_new(from, to) {
                 crate::record_timing::add_since(crate::record_timing::Stage::RefreshWatch, asking);
                 crate::refresh_split::asked(crate::refresh_split::Path::Light, asking, from, to, self.split_info());
                 self.refresh_check(from, to);
@@ -6360,6 +6518,10 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
+        self.copy_whole_free(from, to)
+    }
+
+    fn copy_whole_free(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
@@ -6372,6 +6534,127 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         copied
+    }
+
+    fn finish_stale_refresh(&self, from: usize, to: usize, path: crate::refresh_split::Path, copying: Option<std::time::Instant>, copied: usize) -> usize {
+        crate::record_timing::add_since(crate::record_timing::Stage::RefreshCopy, copying);
+        crate::refresh_split::copied(path, copying, copied, self.split_info());
+        COPY_STATS[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+        self.refresh_check(from, to);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+        }
+        copied
+    }
+
+    fn update_free_lean(&self, from: usize, to: usize) -> usize {
+        let asking = crate::record_timing::start();
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let base = self.start as usize / PAGE;
+        let ranged_on = refresh_ranged();
+        if self.watched.load(Ordering::Relaxed) == 1 {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let ranged = if ranged_on {
+                ranged_asking(&self.ranged.lock().unwrap_or_else(|e| e.into_inner()), from, to)
+            } else {
+                0
+            };
+            let mut clean_or_dirty: Option<(usize, crate::refresh_split::Path, Option<std::time::Instant>, bool)> = None;
+            crate::watch::try_journal_for_copy(from, to, base, &mut copied, ranged, |ans, copied_slice| match ans {
+                crate::watch::CopyAnswer::Clean => {
+                    crate::record_timing::add_since(crate::record_timing::Stage::RefreshWatch, asking);
+                    crate::refresh_split::asked(crate::refresh_split::Path::Light, asking, from, to, self.split_info());
+                    clean_or_dirty = Some((0, crate::refresh_split::Path::Light, None, true));
+                }
+                crate::watch::CopyAnswer::Dirty { now, written, path } => {
+                    crate::record_timing::add_since(crate::record_timing::Stage::RefreshWatch, asking);
+                    crate::refresh_split::asked(path, asking, from, to, self.split_info());
+                    let copying = crate::record_timing::start();
+                    let bytes = self.copy_stale_with_locked(from, to, now, written, copied_slice, ranged_on, ranged);
+                    clean_or_dirty = Some((bytes, path, copying, false));
+                }
+                crate::watch::CopyAnswer::Uncovered => {}
+            });
+            if let Some((bytes, path, copying, is_clean)) = clean_or_dirty {
+                drop(copied);
+                if is_clean {
+                    self.refresh_check(from, to);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from) as u64);
+                    }
+                    return 0;
+                }
+                return self.finish_stale_refresh(from, to, path, copying, bytes);
+            }
+            thread_local! {
+                static TLS_TAKEN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let copied_len = last - first;
+            let got_taken = TLS_TAKEN.with(|buf| {
+                if let Ok(mut taken_buf) = buf.try_borrow_mut() {
+                    taken_buf.clear();
+                    taken_buf.reserve(copied_len);
+                    for &t in &copied[first - base..last - base] {
+                        taken_buf.push(t.max(ranged));
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            drop(copied);
+            if got_taken {
+                return TLS_TAKEN.with(|buf| {
+                    let taken_buf = buf.borrow();
+                    crate::refresh_split::begin();
+                    match crate::watch::with_writes_for_copy(
+                        from,
+                        to,
+                        true,
+                        Some((&taken_buf, ranged)),
+                        |ans| self.finish_lean_uncovered(from, to, asking, ans),
+                    ) {
+                        Some(bytes) => bytes,
+                        None => self.copy_whole_free(from, to),
+                    }
+                });
+            }
+        }
+        crate::refresh_split::begin();
+        let result = crate::watch::with_writes_for_copy(from, to, true, None, |ans| {
+            self.finish_lean_uncovered(from, to, asking, ans)
+        });
+        match result {
+            Some(bytes) => bytes,
+            None => self.copy_whole_free(from, to),
+        }
+    }
+
+    fn finish_lean_uncovered(
+        &self,
+        from: usize,
+        to: usize,
+        asking: Option<std::time::Instant>,
+        ans: Option<(u64, &[(usize, u64)])>,
+    ) -> Option<usize> {
+        crate::record_timing::add_since(crate::record_timing::Stage::RefreshWatch, asking);
+        let path = crate::refresh_split::last();
+        crate::refresh_split::asked(path, asking, from, to, self.split_info());
+        if let Some((now, written)) = ans {
+            self.watched.store(1, Ordering::Relaxed);
+            let copying = crate::record_timing::start();
+            let copied = self.copy_stale(from, to, now, written);
+            Some(self.finish_stale_refresh(from, to, path, copying, copied))
+        } else {
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            None
+        }
     }
 
     /// What `crate::refresh_split`'s list of copies says of this one.
@@ -6462,19 +6745,65 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged_on = refresh_ranged();
+        let ranged = if ranged_on {
+            ranged_asking(&self.ranged.lock().unwrap_or_else(|e| e.into_inner()), from, to)
+        } else {
+            0
+        };
+        self.copy_stale_with_locked(from, to, now, written, &mut copied, ranged_on, ranged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_stale_with_locked(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        copied: &mut [u64],
+        ranged_on: bool,
+        ranged: u64,
+    ) -> usize {
+        thread_local! {
+            static TLS_GATHERED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let fast = refresh_copy_fast();
+        if fast && crate::watch::answer_lean() {
+            return TLS_GATHERED.with(|buf| {
+                if let Ok(mut gathered) = buf.try_borrow_mut() {
+                    gathered.clear();
+                    self.copy_stale_runs(from, to, now, written, copied, ranged_on, ranged, fast, &mut gathered)
+                } else {
+                    self.copy_stale_runs(from, to, now, written, copied, ranged_on, ranged, fast, &mut Vec::new())
+                }
+            });
+        }
+        self.copy_stale_runs(from, to, now, written, copied, ranged_on, ranged, fast, &mut Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_stale_runs(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        copied: &mut [u64],
+        ranged_on: bool,
+        ranged: u64,
+        fast: bool,
+        gathered: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        let base = self.start as usize / PAGE;
         let mut writes = written.iter().peekable();
         let (mut bytes, mut run) = (0, None);
         let last = (to - 1) / PAGE;
         // (`refresh_ranged`) A range taken whole after its pages' notes, and
         // not written since, is as it was; a page left to a deferred
         // copy-back below keeps this refresh from noting the range.
-        let ranged_on = refresh_ranged();
-        let ranged = if ranged_on { ranged_asking(&self.ranged.lock().unwrap_or_else(|e| e.into_inner()), from, to) } else { 0 };
         let mut whole = true;
-        let fast = refresh_copy_fast();
-        let mut gathered: Vec<(usize, usize)> = Vec::new();
         for page in from / PAGE..=last {
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
@@ -6508,7 +6837,11 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+                    *at = if crate::watch::guard_answer_lean() {
+                        (*at).max(now).max(write)
+                    } else {
+                        now
+                    };
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
@@ -6530,7 +6863,7 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
             }
         }
         if fast && !gathered.is_empty() {
-            bytes += self.copy_runs(&gathered);
+            bytes += self.copy_runs(gathered);
         }
         if ranged_on && whole {
             // All of the range is in the copy as of this asking.
@@ -7548,6 +7881,52 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Read-only lookup of an existing host copy holding `[address, address + len)`
+/// without creating one or updating usage timestamps (diagnostics).
+pub(crate) fn find_readonly(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    let map = buffers_read();
+    if let Some((key, key_end, shadow)) = map
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end >= end)
+        .map(|(k, e)| (*k, e.end, e.shadow.clone()))
+    {
+        if let Some(shadow) = shadow {
+            return Some(shadow);
+        }
+        return sharer(&map, key, key_end, nested_one_copy())
+            .and_then(|other| map.get(&other).and_then(|e| e.shadow.clone()));
+    }
+    drop(map);
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let (start, win_len) = loose_key(&loose, address, end, len <= 1, false);
+    if crate::inplace::level() > 0
+        && let Some(key) = holder(
+            loose
+                .range((start, 0)..=(address, u64::MAX))
+                .filter(|(key, shadow)| **key != (start, win_len) && shadow.place.is_some())
+                .map(|(key, _)| *key),
+            address,
+            end,
+        )
+        && let Some(shadow) = loose.get(&key)
+    {
+        return Some(shadow.clone());
+    }
+    loose.get(&(start, win_len)).cloned()
+}
+
+/// Read-only lookup of an existing exact-view copy for `[address, address + len)`.
+pub(crate) fn exact_readonly(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 {
+        return None;
+    }
+    let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    guard.1.get(&(address, len)).map(|(shadow, _)| shadow.clone())
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -7723,11 +8102,147 @@ pub(crate) fn lookup_line(frames: f64) {
     );
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    if !lookup_cache() {
-        return lookup_tables(address, len, any);
+/// A run of the heap's buffer-view pass (`VICTORY_HEAP_PASS_HOLD=1`) asks
+/// for the same host copies thousands of times. While a pass cache is
+/// open, those asks share one answer. The answer is dropped when the
+/// tables change ([`TABLES_CHANGED`]), so a buffer registered before the
+/// ask that a submission uses is not hidden behind an older copy. Windows
+/// are not remembered: handing one out notes that it was asked for.
+struct PassCache {
+    tables: u64,
+    map: std::collections::HashMap<(u64, u64, bool), std::sync::Weak<Shadow>>,
+}
+
+static PASS_CACHE_ON: AtomicBool = AtomicBool::new(false);
+static PASS_CACHE: std::sync::RwLock<Option<PassCache>> = std::sync::RwLock::new(None);
+
+/// Starts a pass cache. Nested calls are not used; the matching
+/// [`end_pass_cache`] clears it.
+pub(crate) fn begin_pass_cache() {
+    {
+        let mut guard = PASS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(PassCache {
+            tables: TABLES_CHANGED.load(Ordering::Acquire),
+            map: std::collections::HashMap::new(),
+        });
     }
-    lookup_remembered(address, len, any)
+    PASS_CACHE_ON.store(true, Ordering::Release);
+}
+
+/// Drops the pass cache. Asks go back to the tables.
+pub(crate) fn end_pass_cache() {
+    PASS_CACHE_ON.store(false, Ordering::Release);
+    *PASS_CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Clears the pass cache when this guard drops, including on a panic.
+pub(crate) struct PassCacheGuard;
+
+impl PassCacheGuard {
+    pub(crate) fn begin() -> Self {
+        begin_pass_cache();
+        Self
+    }
+}
+
+impl Drop for PassCacheGuard {
+    fn drop(&mut self) {
+        end_pass_cache();
+    }
+}
+
+/// Finds each ask once so the copies exist, then again so the pass cache
+/// holds them at one table generation. Creating a copy bumps
+/// [`TABLES_CHANGED`], which would otherwise forget every answer but the
+/// last. The cache is off for the first walk (callers that have not opened
+/// one still get the finds).
+pub(crate) fn warm_finds(asks: &[(u64, u64)]) {
+    let on = PASS_CACHE_ON.swap(false, Ordering::AcqRel);
+    for &(address, len) in asks {
+        let _ = find(address, len);
+    }
+    if !on {
+        return;
+    }
+    {
+        let mut guard = PASS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = guard.as_mut() {
+            cache.map.clear();
+            cache.tables = TABLES_CHANGED.load(Ordering::Acquire);
+        }
+    }
+    PASS_CACHE_ON.store(true, Ordering::Release);
+    for &(address, len) in asks {
+        let _ = find(address, len);
+    }
+}
+
+enum PassHit {
+    Miss,
+    Copy(Arc<Shadow>),
+}
+
+fn pass_cache_get(address: u64, len: u64, any: bool) -> PassHit {
+    if !PASS_CACHE_ON.load(Ordering::Acquire) {
+        return PassHit::Miss;
+    }
+    let guard = PASS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = guard.as_ref() else {
+        return PassHit::Miss;
+    };
+    // Re-read after the map lookup. A registration that landed in between
+    // bumped the count under its table lock; this ask then misses and
+    // reads the tables.
+    if cache.tables != TABLES_CHANGED.load(Ordering::Acquire) {
+        return PassHit::Miss;
+    }
+    let found = cache
+        .map
+        .get(&(address, len, any))
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|shadow| !shadow.window);
+    if cache.tables != TABLES_CHANGED.load(Ordering::Acquire) {
+        return PassHit::Miss;
+    }
+    match found {
+        Some(shadow) => PassHit::Copy(shadow),
+        None => PassHit::Miss,
+    }
+}
+
+fn pass_cache_store(address: u64, len: u64, any: bool, shadow: &Arc<Shadow>) {
+    if shadow.window || !PASS_CACHE_ON.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = PASS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = guard.as_mut() else {
+        return;
+    };
+    let now = TABLES_CHANGED.load(Ordering::Acquire);
+    if cache.tables != now {
+        cache.map.clear();
+        cache.tables = now;
+    }
+    if cache.map.len() >= 16_384 && !cache.map.contains_key(&(address, len, any)) {
+        cache.map.clear();
+    }
+    cache.map.insert((address, len, any), Arc::downgrade(shadow));
+}
+
+fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if let PassHit::Copy(shadow) = pass_cache_get(address, len, any) {
+        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(shadow);
+    }
+    let shadow = if !lookup_cache() {
+        lookup_tables(address, len, any)
+    } else {
+        lookup_remembered(address, len, any)
+    };
+    if let Some(shadow) = &shadow {
+        pass_cache_store(address, len, any, shadow);
+    }
+    shadow
 }
 
 /// [`lookup`] with [`lookup_cache`].
@@ -9024,6 +9539,66 @@ mod lookup_cache_tests {
 }
 
 #[cfg(test)]
+mod pass_cache_tests {
+    use super::{begin_pass_cache, end_pass_cache, find, register, unregister, warm_finds};
+    use std::sync::Arc;
+
+    /// The pass cache returns the copy an uncached ask would, and a table
+    /// change drops the remembered one: an inner buffer registered after
+    /// the first ask is what the next ask of its range finds.
+    #[test]
+    fn a_pass_remembers_a_copy_until_the_tables_change() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let resource = 0x6e11_0001usize;
+        let inner_res = 0x6e11_0002usize;
+        let start = 0x6e11_0000_0000u64;
+        register(resource, start, 8192);
+        begin_pass_cache();
+        let first = find(start + 16, 256).expect("copy");
+        let again = find(start + 16, 256).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.host_width(), unsafe { first.buffer.GetDesc() }.Width);
+        assert_eq!(first.host_width(), first.host_width());
+        let inner_at = start + 4096;
+        let before = find(inner_at, 128).expect("outer holds the range");
+        assert!(Arc::ptr_eq(&before, &first));
+        register(inner_res, inner_at, 1024);
+        let nested = find(inner_at, 128).expect("inner");
+        assert!(!Arc::ptr_eq(&nested, &first), "the new buffer is not hidden");
+        let outer = find(start + 16, 256).expect("outer still");
+        assert!(Arc::ptr_eq(&outer, &first));
+        let warmed = {
+            begin_pass_cache();
+            warm_finds(&[(start + 16, 256), (inner_at, 128)]);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        for _ in 0..32 {
+                            assert!(Arc::ptr_eq(&find(start + 16, 256).unwrap(), &first));
+                            assert!(Arc::ptr_eq(&find(inner_at, 128).unwrap(), &nested));
+                        }
+                    });
+                }
+            });
+            let pair = (
+                find(start + 16, 256).expect("warmed outer"),
+                find(inner_at, 128).expect("warmed inner"),
+            );
+            end_pass_cache();
+            pair
+        };
+        assert!(Arc::ptr_eq(&warmed.0, &first));
+        assert!(Arc::ptr_eq(&warmed.1, &nested));
+        let after = find(start + 16, 256).expect("after the pass");
+        assert!(Arc::ptr_eq(&after, &first));
+        unregister(inner_res, inner_at);
+        unregister(resource, start);
+    }
+}
+
+#[cfg(test)]
 mod remembered_lookup_tests {
     use super::{lookup_remembered, register, unregister};
     use std::sync::Arc;
@@ -9326,5 +9901,315 @@ mod refresh_copy_fast_tests {
 
         // SAFETY: `base` was allocated by this test with `VirtualAlloc`.
         assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn answer_lean_shadow_copies_match_off() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(buffer) = warp_buffer() else {
+            return;
+        };
+        let _turn = crate::watch::ask_once_turn();
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGES: usize = 70; // > NOTE_GROUP (64) to exercise multi-group skipping
+        const N: usize = PAGES * super::PAGE;
+
+        let make_region = || unsafe {
+            let p = VirtualAlloc(std::ptr::null(), N, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!p.is_null());
+            p
+        };
+        let base_off = make_region();
+        let base_on = make_region();
+        let addr_off = base_off as usize;
+        let addr_on = base_on as usize;
+
+        for ranged in [false, true] {
+            for fast in [false, true] {
+                super::RANGED_TEST.with(|c| c.set(Some(ranged)));
+                let mut buf_off = vec![0u8; N];
+                let mut buf_on = vec![0u8; N];
+                let sh_off = Shadow::new(buffer.clone(), buf_off.as_mut_ptr(), 0, addr_off as u64, N as u64);
+                let sh_on = Shadow::new(buffer.clone(), buf_on.as_mut_ptr(), 0, addr_on as u64, N as u64);
+
+                let write_both = |off: usize, val: u8| unsafe {
+                    base_off.add(off).write_volatile(val);
+                    base_on.add(off).write_volatile(val);
+                };
+
+                // Initial partial-range copy, then full-range copy.
+                write_both(100, 0x11);
+                write_both(66 * super::PAGE + 200, 0x22);
+                let run_update = |lean: bool, sh: &Shadow, addr: usize, from_off: usize, to_off: usize| {
+                    with_refresh_copy_fast(fast, || {
+                        crate::watch::with_answer_lean_for_test(lean, || sh.update(addr + from_off, to_off - from_off))
+                    })
+                };
+
+                // Step 1: non-ask_once (kernel path)
+                let c_off = run_update(false, &sh_off, addr_off, 0, 10 * super::PAGE);
+                let c_on = run_update(true, &sh_on, addr_on, 0, 10 * super::PAGE);
+                assert_eq!(c_on, c_off);
+                assert_eq!(buf_on, buf_off);
+
+                // Step 2: full-range refresh under ask_once (mix of 0-copied pages and already-copied pages)
+                crate::watch::ask_once_for_submit(&[(addr_off, addr_off + N), (addr_on, addr_on + N)]);
+                let c_off = run_update(false, &sh_off, addr_off, 0, N);
+                let c_on = run_update(true, &sh_on, addr_on, 0, N);
+                assert_eq!(c_on, c_off);
+                assert_eq!(buf_on, buf_off);
+
+                // Step 3: clean re-refresh under ask_once (both must copy 0)
+                assert_eq!(run_update(false, &sh_off, addr_off, 0, N), 0);
+                assert_eq!(run_update(true, &sh_on, addr_on, 0, N), 0);
+                crate::watch::ask_once_end();
+
+                // Step 4: mutate one page in group 1 (page 67) while group 0 remains clean, then ask_once
+                write_both(67 * super::PAGE + 17, 0x77);
+                crate::watch::ask_once_for_submit(&[(addr_off, addr_off + N), (addr_on, addr_on + N)]);
+                let c_off = run_update(false, &sh_off, addr_off, 0, N);
+                let c_on = run_update(true, &sh_on, addr_on, 0, N);
+                assert_eq!(c_on, c_off);
+                assert_eq!(buf_on, buf_off);
+                assert_eq!(buf_on[67 * super::PAGE + 17], 0x77);
+                crate::watch::ask_once_end();
+            }
+        }
+        super::RANGED_TEST.with(|c| c.set(None));
+        unsafe {
+            assert_ne!(VirtualFree(base_off.cast(), 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(base_on.cast(), 0, MEM_RELEASE), 0);
+        }
+        crate::watch::tests::forget_written(addr_off, N);
+        crate::watch::tests::forget_written(addr_on, N);
+    }
+
+    #[test]
+    fn guard_answer_lean_shadow_copies_match_off() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        use windows_sys::Win32::Foundation::CloseHandle;
+        let Some(buffer) = warp_buffer() else {
+            return;
+        };
+        let _turn = crate::watch::ask_once_turn();
+        const BLOCKS: usize = 70; // > 64 blocks to exercise multi-word block bitmaps
+        const N: usize = BLOCKS * super::PAGE;
+
+        let make_view_pair = || unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                N as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let v0 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N).Value as usize;
+            let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N).Value as usize;
+            assert_ne!(v0, 0);
+            assert_ne!(v1, 0);
+            crate::inplace::title_memory_view(v0, N, section as usize, 0);
+            crate::inplace::title_memory_view(v1, N, section as usize, 0);
+            (section, v0, v1)
+        };
+        let (sec_off, v_off, alias_off) = make_view_pair();
+        let (sec_on, v_on, alias_on) = make_view_pair();
+
+        for ranged in [false, true] {
+            for answer_lean in [false, true] {
+                super::RANGED_TEST.with(|c| c.set(Some(ranged)));
+                let mut buf_off = vec![0u8; N];
+                let mut buf_on = vec![0u8; N];
+                let sh_off = Shadow::new(buffer.clone(), buf_off.as_mut_ptr(), 0, v_off as u64, N as u64);
+                let sh_on = Shadow::new(buffer.clone(), buf_on.as_mut_ptr(), 0, v_on as u64, N as u64);
+
+                let write_both = |off: usize, val: u8, via_alias: bool| unsafe {
+                    let p_off = if via_alias { alias_off } else { v_off };
+                    let p_on = if via_alias { alias_on } else { v_on };
+                    (p_off as *mut u8).add(off).write_volatile(val);
+                    (p_on as *mut u8).add(off).write_volatile(val);
+                };
+                let run_update = |guard_lean: bool, sh: &Shadow, addr: usize, from_off: usize, to_off: usize| {
+                    crate::watch::with_answer_lean_for_test(answer_lean, || {
+                        crate::watch::with_guard_answer_lean_for_test(guard_lean, || {
+                            sh.update(addr + from_off, to_off - from_off)
+                        })
+                    })
+                };
+
+                // Initial partial-range copy, then full-range copy (guards protect all 70 blocks).
+                write_both(100, 0x11, false);
+                write_both(66 * super::PAGE + 200, 0x22, true);
+                assert_eq!(
+                    run_update(true, &sh_on, v_on, 0, 10 * super::PAGE),
+                    run_update(false, &sh_off, v_off, 0, 10 * super::PAGE)
+                );
+                assert_eq!(buf_on, buf_off);
+
+                assert_eq!(
+                    run_update(true, &sh_on, v_on, 0, N),
+                    run_update(false, &sh_off, v_off, 0, N)
+                );
+                assert_eq!(buf_on, buf_off);
+
+                // Clean re-refresh (shared guard path).
+                assert_eq!(run_update(false, &sh_off, v_off, 0, N), 0);
+                assert_eq!(run_update(true, &sh_on, v_on, 0, N), 0);
+
+                // Submission with alias write before ask_once_for_submit, then full + sub-range reuse.
+                write_both(67 * super::PAGE + 17, 0x77, true);
+                crate::watch::with_guard_answer_lean_for_test(true, || {
+                    crate::watch::ask_once_for_submit(&[(v_off, v_off + N), (v_on, v_on + N)]);
+                });
+                assert_eq!(run_update(false, &sh_off, v_off, 0, N), run_update(true, &sh_on, v_on, 0, N));
+                assert_eq!(buf_on, buf_off);
+                assert_eq!(buf_on[67 * super::PAGE + 17], 0x77);
+                assert_eq!(run_update(false, &sh_off, v_off, 64 * super::PAGE, N), 0);
+                assert_eq!(run_update(true, &sh_on, v_on, 64 * super::PAGE, N), 0);
+                crate::watch::ask_once_end();
+            }
+        }
+
+        super::RANGED_TEST.with(|c| c.set(None));
+        for &(sec, a, b) in &[(sec_off, v_off, alias_off), (sec_on, v_on, alias_on)] {
+            crate::watch::title_memory_remapped(a, N);
+            crate::watch::title_memory_remapped(b, N);
+            unsafe {
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: a as *mut _ });
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: b as *mut _ });
+                CloseHandle(sec);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_answer_lean_concurrent_shadow_copies_match_off() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        let Some(buffer) = warp_buffer() else {
+            return;
+        };
+        const BLOCKS: usize = 8;
+        const N: usize = BLOCKS * super::PAGE;
+        const WRITERS: usize = 2;
+        const ROUNDS: u64 = 200;
+
+        for lean in [false, true] {
+            let (section, v0, v1) = unsafe {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    N as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let v0 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N).Value as usize;
+                let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N).Value as usize;
+                assert_ne!(v0, 0);
+                assert_ne!(v1, 0);
+                crate::inplace::title_memory_view(v0, N, section as usize, 0);
+                crate::inplace::title_memory_view(v1, N, section as usize, 0);
+                (section, v0, v1)
+            };
+
+            let mut buf_a = vec![0u8; N];
+            let mut buf_b = vec![0u8; N];
+            let sh_a = Shadow::new(buffer.clone(), buf_a.as_mut_ptr(), 0, v0 as u64, N as u64);
+            let sh_b = Shadow::new(buffer.clone(), buf_b.as_mut_ptr(), 0, v1 as u64, N as u64);
+            // Guard both views initially.
+            crate::watch::with_guard_answer_lean_for_test(lean, || {
+                sh_a.update(v0, N);
+                sh_b.update(v1, N);
+            });
+
+            let expected: Vec<Vec<AtomicU64>> = (0..BLOCKS)
+                .map(|_| (0..WRITERS).map(|_| AtomicU64::new(0)).collect())
+                .collect();
+
+            std::thread::scope(|s| {
+                for w in 0..WRITERS {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let mut seed = (w as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        let mut seq = [0u64; BLOCKS];
+                        for round in 0..ROUNDS {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            let b = ((seed >> 33) as usize) % BLOCKS;
+                            let base = if (seed >> 49) & 1 == 0 { v0 } else { v1 };
+                            seq[b] += 1;
+                            let val = seq[b];
+                            unsafe { ((base + b * super::PAGE + w * 8) as *mut u64).write_volatile(val) };
+                            expected[b][w].store(val, Ordering::Release);
+                            if round % 8 == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                    });
+                }
+                for (sh, base) in [(&sh_a, v0), (&sh_b, v1)] {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        crate::watch::with_answer_lean_for_test(lean, || {
+                            crate::watch::with_guard_answer_lean_for_test(lean, || {
+                                let mut seed = (base as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                                for _ in 0..ROUNDS {
+                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                    let b0 = ((seed >> 41) as usize) % BLOCKS;
+                                    let b1 = (b0 + 1 + (((seed >> 49) as usize) % (BLOCKS - b0))).min(BLOCKS);
+                                    let want: Vec<[u64; WRITERS]> = (b0..b1)
+                                        .map(|b| std::array::from_fn(|w| expected[b][w].load(Ordering::Acquire)))
+                                        .collect();
+                                    sh.update(base + b0 * super::PAGE, (b1 - b0) * super::PAGE);
+                                    for b in b0..b1 {
+                                        for w in 0..WRITERS {
+                                            let got = unsafe {
+                                                (sh.data().add(b * super::PAGE + w * 8) as *const u64).read_volatile()
+                                            };
+                                            assert!(
+                                                got >= want[b - b0][w],
+                                                "lean={lean}: missed write block {b} writer {w}: got {got} < want {}",
+                                                want[b - b0][w]
+                                            );
+                                        }
+                                    }
+                                }
+                                // Final full-copy check after writes stabilize.
+                                let want: Vec<[u64; WRITERS]> = (0..BLOCKS)
+                                    .map(|b| std::array::from_fn(|w| expected[b][w].load(Ordering::Acquire)))
+                                    .collect();
+                                sh.update(base, N);
+                                for b in 0..BLOCKS {
+                                    for w in 0..WRITERS {
+                                        let got = unsafe {
+                                            (sh.data().add(b * super::PAGE + w * 8) as *const u64).read_volatile()
+                                        };
+                                        assert!(got >= want[b][w]);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+
+            crate::watch::title_memory_remapped(v0, N);
+            crate::watch::title_memory_remapped(v1, N);
+            unsafe {
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: v0 as *mut _ });
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: v1 as *mut _ });
+                CloseHandle(section);
+            }
+        }
     }
 }

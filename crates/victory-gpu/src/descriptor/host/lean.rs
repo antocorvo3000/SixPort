@@ -53,7 +53,7 @@ pub(super) fn title_key([tag, id, generation]: [u32; 3]) -> u64 {
 }
 
 #[derive(Default)]
-pub(super) struct Records(Vec<u8>);
+pub(super) struct Records(pub(super) Vec<u8>);
 
 pub(super) struct BufferChanges([HashSet<u32>; SLOT_SHARDS]);
 
@@ -270,21 +270,56 @@ impl Work {
                     )
                 };
                 let end = if done == 0 {
-                    // Apply a single blocked, superseded or unsupported
-                    // slot before returning to the rest of the run.
-                    let change = &batch[start];
-                    let _fallback = Scope::begin_if(Stage::HeapJoinedFallback, self.profile);
-                    let _counts = HeapApplyRange::begin(self.timing, 1);
-                    let _sample = HeapApplySample::begin(self.timing);
-                    let _slot = heap_apply_step(Stage::HeapApplySlot);
-                    let words = change.record.words();
-                    let superseded = live_words(change.handle) != words;
-                    heap.apply_copied(change.index, change.handle, MirrorApply::Parallel);
-                    if superseded || live_words(change.handle) != words {
-                        heap.note_lean_title_key(change.index, RETRY);
+                    let wide_end = self.wide_single_end(batch, start);
+                    if wide_end > start {
+                        let run = &batch[start..wide_end];
+                        let before: Vec<([u32; 3], bool)> = run
+                            .iter()
+                            .map(|change| {
+                                let words = change.record.words();
+                                (words, live_words(change.handle) != words)
+                            })
+                            .collect();
+                        let threads = crate::descriptor::heap_sync_wide_threads().min(run.len());
+                        let chunk = run.len().div_ceil(threads);
+                        std::thread::scope(|scope| {
+                            for part in run.chunks(chunk) {
+                                scope.spawn(move || {
+                                    for change in part {
+                                        heap.apply_copied(
+                                            change.index,
+                                            change.handle,
+                                            MirrorApply::Parallel,
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                        for (change, (words, superseded)) in run.iter().zip(before) {
+                            if superseded || live_words(change.handle) != words {
+                                heap.note_lean_title_key(change.index, RETRY);
+                            }
+                        }
+                        HEAP_SYNC_WIDE_SLOTS.fetch_add(run.len() as u64, Relaxed);
+                        self.counts.fallback += run.len() as u64;
+                        wide_end
+                    } else {
+                        // Apply a single blocked, superseded or unsupported
+                        // slot before returning to the rest of the run.
+                        let change = &batch[start];
+                        let _fallback = Scope::begin_if(Stage::HeapJoinedFallback, self.profile);
+                        let _counts = HeapApplyRange::begin(self.timing, 1);
+                        let _sample = HeapApplySample::begin(self.timing);
+                        let _slot = heap_apply_step(Stage::HeapApplySlot);
+                        let words = change.record.words();
+                        let superseded = live_words(change.handle) != words;
+                        heap.apply_copied(change.index, change.handle, MirrorApply::Parallel);
+                        if superseded || live_words(change.handle) != words {
+                            heap.note_lean_title_key(change.index, RETRY);
+                        }
+                        self.counts.fallback += 1;
+                        start + 1
                     }
-                    self.counts.fallback += 1;
-                    start + 1
                 } else {
                     start + done
                 };
@@ -305,6 +340,27 @@ impl Work {
         }
         self.mirrored += self.due.len() as u64;
         self.due.clear();
+    }
+
+    /// Consecutive shader-visible singles with distinct slots, when wide
+    /// sync is on and the run is long enough to be worth a set of threads.
+    /// `start` when the next slot stays on this thread.
+    fn wide_single_end(&self, batch: &[Change], start: usize) -> usize {
+        if !crate::descriptor::heap_sync_wide() || crate::descriptor::heap_sync_wide_threads() < 2 {
+            return start;
+        }
+        if start >= batch.len() || !matches!(self.prepared.get(start), Some(Kind::Single)) {
+            return start;
+        }
+        let mut seen = HashSet::new();
+        let mut end = start;
+        while end < batch.len()
+            && matches!(self.prepared.get(end), Some(Kind::Single))
+            && seen.insert(batch[end].index)
+        {
+            end += 1;
+        }
+        if end - start >= 4 { end } else { start }
     }
 }
 

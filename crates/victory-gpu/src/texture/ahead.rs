@@ -66,6 +66,15 @@ impl FirstUse {
             == Err(COPYING)
     }
 
+    pub(crate) fn is_held_readonly(&self, passive: bool) -> bool {
+        let state = self.state.load(Ordering::Acquire);
+        if passive {
+            state != DIRECT
+        } else {
+            state == COPYING
+        }
+    }
+
     pub(crate) fn direct(&self) {
         if self.hold_descriptor(false) {
             drop(self.transfer.lock().unwrap_or_else(|e| e.into_inner()));

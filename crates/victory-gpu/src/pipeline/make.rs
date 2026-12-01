@@ -229,6 +229,68 @@ fn all_early_from(value: Option<&str>) -> u8 {
     }
 }
 
+/// Draws held until the host pipeline was finished, and the milliseconds
+/// they waited, since the last frame line (`VICTORY_PIPELINE_HOLD=1`).
+static HELD_DRAWS: AtomicU64 = AtomicU64::new(0);
+static HELD_MS: AtomicU64 = AtomicU64::new(0);
+/// Holds that ran out of [`HOLD_MOST`] before the pipeline was made.
+static HELD_GAVE_UP: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PIPELINE_HOLD=1`: a draw waits until the worker has finished
+/// the pipeline, instead of dropping it when the frame budget runs out.
+fn hold_draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = hold_from(std::env::var_os("VICTORY_PIPELINE_HOLD").as_deref());
+        if on {
+            tracing::info!("draws wait until the host pipeline is made (VICTORY_PIPELINE_HOLD=1)");
+        }
+        on
+    })
+}
+
+pub(crate) fn hold_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Waits until `p` has been made. The worker sets `made` and then notifies
+/// [`DONE`], so a wake always sees the result of the writes that finished it.
+/// A pipeline that is still not made after this long lets its draw go on
+/// (and drop, as without the hold), so a make that never reports cannot
+/// stop the title for good.
+const HOLD_MOST: Duration = Duration::from_secs(3);
+
+fn wait_until_made(p: &Pending) {
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let Some(left) = HOLD_MOST.checked_sub(started.elapsed()) else {
+            HELD_GAVE_UP.fetch_add(1, Ordering::Relaxed);
+            break;
+        };
+        held = done.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    HELD_DRAWS.fetch_add(1, Ordering::Relaxed);
+    HELD_MS.fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn log_hold() {
+    if !hold_draws() {
+        return;
+    }
+    let draws = HELD_DRAWS.swap(0, Ordering::Relaxed);
+    let ms = HELD_MS.swap(0, Ordering::Relaxed);
+    let gave_up = HELD_GAVE_UP.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        draws,
+        ms,
+        gave_up,
+        "draws held until the host pipeline was made (VICTORY_PIPELINE_HOLD=1)"
+    );
+}
+
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -243,7 +305,13 @@ fn shared_budget() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
+/// With [`hold_draws`] the draw waits until the worker finishes, and the
+/// frame budget does not drop it.
 fn wait(p: &Pending, frame: u64) {
+    if hold_draws() {
+        wait_until_made(p);
+        return;
+    }
     let budget = wait_budget();
     if budget.is_zero() || slow(p) {
         return;
@@ -505,5 +573,34 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn hold_is_off_unless_one() {
+        use std::ffi::OsStr;
+        assert!(!hold_from(None));
+        assert!(!hold_from(Some(OsStr::new("0"))));
+        assert!(!hold_from(Some(OsStr::new("true"))));
+        assert!(hold_from(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn a_draw_waits_until_the_worker_finishes() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let (go, gone) = std::sync::mpsc::channel();
+        let worker = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                gone.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                p.make();
+            })
+        };
+        let started = Instant::now();
+        go.send(()).unwrap();
+        wait_until_made(&p);
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(matches!(p.made.get(), Some(Err(FailReason::Refused))));
+        worker.join().unwrap();
     }
 }

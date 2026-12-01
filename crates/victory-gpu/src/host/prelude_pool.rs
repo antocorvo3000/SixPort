@@ -26,7 +26,7 @@ fn enabled_from(value: Option<&str>) -> bool {
 }
 
 impl Pool {
-    fn take_with(&self, make: impl FnOnce() -> Option<Prelude>) -> Option<Prelude> {
+    pub(super) fn take_with(&self, make: impl FnOnce() -> Option<Prelude>) -> Option<Prelude> {
         let idle = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(IdlePrelude(prelude)) = idle {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -37,7 +37,7 @@ impl Pool {
         }
     }
 
-    fn give(&self, prelude: Prelude) {
+    pub(super) fn give(&self, prelude: Prelude) {
         let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < IDLE_LIMIT {
             idle.push(IdlePrelude(prelude));

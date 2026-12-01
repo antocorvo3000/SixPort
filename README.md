@@ -8,22 +8,22 @@ console's own code runs natively; SixPort provides the console's system services
 works around any protection, and no game files, shaders or caches are included or shared
 (see [docs/asset-policy.md](docs/asset-policy.md)).
 
-## Status (29 Nov 2026, AMD Radeon RX 6800 XT, i7-12700K, 32 GB, Windows 11)
+## Status (1 Dec 2026, AMD Radeon RX 6800 XT, i7-12700K, 32 GB, Windows 11)
 
 | | Result |
 |---|---|
 | Boot, intro video, start screen, menus | work |
 | Loading into the world | works, no failed DirectStorage reads |
 | The world (prologue) | drawn and lit, characters and hair complete, picture complete once loaded |
-| Output | Series X mode, native 3840x2160, **no upscaling** |
+| Output | Series X mode, 3840x2160 output; the scene drawn at 1920x1080 and brought up by the title's own upscaler, menus and text at 4K (the launcher offers 4K, 1440p and Full HD) |
 | Speed in the world | **about 9.5-10 fps** with about 4,900 draws a frame (was 5-8 fps on 26 Nov) |
 | GPU time of the title's own work | about 53 ms a frame (was 60-63, and 110 before the optimizer work) |
 | Stability | long sessions in the world without a crash or device removal |
 
 Still open: the submitting thread (about 87 ms of work a frame) is now the limit, not the card; rare short green
 streaks can still appear on a few objects; the title's ray-traced light is experimental (`VICTORY_RAYS=1`), a
-constant ambient light stands in for it; streaming is paced by frames, so the first textures arrive slowly until
-the frame rate goes up.
+constant ambient light stands in for it; streaming is paced by frames, so the first seconds of the first shots of a
+scene can still miss buildings far away while loading frames take 200-500 ms.
 
 ## Improvements
 
@@ -92,11 +92,28 @@ The title's GPU time went from 60-63 to **about 53 ms** a frame; one compute pas
   normalized buffer conversions, rectangles completed opposite their right angle, descriptors joined through nested
   control flow, wave64 mesh shaders exchange first-lane reads across their two halves.
 
+### Loading: the title's memory mapping out of the way
+
+The title maps its physical pages one at a time, hundreds of thousands of times while a scene loads, and its
+streaming thread waited in those calls for about half of the load.
+
+- **Views shown beside the title** (on by default, `VICTORY_MAP_ON_DEMAND=0` turns it off): a view the title maps
+  is recorded at once and shown to Windows by a thread of ours right after; a touch before that shows it on the
+  spot. A mapping call went from **250-500 us to 2-8 us**, and the title read **12.2 GB of its packages in the first
+  120 s instead of 7.0**: the opening scenes are complete from their first shots.
+- **Host copies read title memory through the physical section's own view**, not through the kernel, when the
+  range is one run of one section: no first-touch faults on the title's view, no address space lock.
+- **DirectStorage writes into physical pages through one kept view of each section**, instead of mapping,
+  committing and unmapping a view for each of some 270,000 writes a run.
+- **The process runs above normal priority and out of Windows 11's efficiency mode**: with other programs busy, the
+  title's streaming thread (which runs below normal) lost its cores, and the same build loaded about half as fast.
+- Stack dumps of every thread at chosen seconds (`VICTORY_STACKS=<seconds>,...`), in every build, for finding where a load waits.
+
 ### Pipelines and loading
 
 - **Pipelines prepared once ahead of play** and warmed from a pipeline library; new pipelines start compiling when
-  the title creates them (`VICTORY_PIPELINE_ALL_EARLY`), precompiled pipeline creation
-  (`VICTORY_PRECOMPILED_PIPELINES`), library stored later off the hot path (`VICTORY_LIBRARY_STORE_LATER`).
+  the title creates them (`VICTORY_PIPELINE_ALL_EARLY`), precompiled pipelines created from the
+  serialized descriptions, library stored later off the hot path (`VICTORY_LIBRARY_STORE_LATER`).
 - **DirectStorage:** parallel file handles and sorted batches (`VICTORY_DSTORAGE_IO=handles`,
   `VICTORY_DSTORAGE_SORT`).
 - **Textures:** memory only for mapped mip levels, up to 95% of the card's budget, LRU eviction only when over the

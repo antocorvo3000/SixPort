@@ -1,4 +1,5 @@
-﻿# Launcher: a window before the game to choose the output resolution, then one button that prepares the
+﻿# Launcher: a window before the game to choose the resolution the scene is drawn at (the picture always
+# goes out at 4K, menus and text drawn at 4K by the title itself), then one button that prepares the
 # shaders if the build changed, warms the pipeline book, and starts the game.
 #   powershell -ExecutionPolicy Bypass -File launcher.ps1
 # Everything is looked for in the launcher's own folder: background.jpg (or .png) for the window,
@@ -15,7 +16,7 @@ New-Item -ItemType Directory -Force $dataRoot | Out-Null
 $configPath = @((Join-Path $here 'launcher.json'), (Join-Path $dataRoot 'launcher.json')) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $configPath) { $configPath = Join-Path $dataRoot 'launcher.json' }
 
-$config = [ordered]@{ resolution = '3840x2160'; preparedFor = ''; warmedBookFor = ''; victory = ''; gameDir = ''; exe = ''; cacheDir = ''; dataDir = '' }
+$config = [ordered]@{ resolution = '1920x1080'; preparedFor = ''; warmedBookFor = ''; victory = ''; gameDir = ''; exe = ''; cacheDir = ''; dataDir = '' }
 if (Test-Path $configPath) {
     try { (Get-Content $configPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $config[$_.Name] = $_.Value } } catch {}
 }
@@ -178,7 +179,8 @@ function New-Pill($text, $x, $y, $w, $h, $size) {
     $form.Controls.Add($b); $b
 }
 
-# Resolution: three pills, the chosen one pink.
+# The scene's resolution: three pills, the chosen one pink. The output stays 4K; the title's own
+# upscaler brings the scene up to it (VICTORY_RENDER_SCALE), and draws menus, text and HUD at 4K.
 $resButtons = @{}
 $x = 60
 foreach ($res in '3840x2160', '2560x1440', '1920x1080') {
@@ -197,7 +199,7 @@ function Update-Resolution {
         $b.Invalidate()
     }
 }
-if (-not $resButtons.ContainsKey([string]$config.resolution)) { $config.resolution = '3840x2160' }
+if (-not $resButtons.ContainsKey([string]$config.resolution)) { $config.resolution = '1920x1080' }
 Update-Resolution
 
 $play = New-Pill 'GIOCA' 60 624 482 70 24
@@ -279,7 +281,11 @@ $play.Add_Click({
         if (-not (Invoke-Prepare $buildStamp $bookStamp)) { return }
     }
     Set-RunEnvironment
-    if ($config.resolution -ne '3840x2160') { $env:VICTORY_OUTPUT = $config.resolution }
+    # 4K: the scene at full size; 1440p: the title's own choice on Series X (2/3); Full HD: half.
+    switch ($config.resolution) {
+        '3840x2160' { $env:VICTORY_RENDER_SCALE = '1.0' }
+        '1920x1080' { $env:VICTORY_RENDER_SCALE = '0.5' }
+    }
     Show-State 'Avvio...'
     Start-Process $victory -ArgumentList 'run', "`"$exe`"", '--execute' -WorkingDirectory $dataRoot
     $form.Close()

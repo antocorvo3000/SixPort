@@ -177,6 +177,7 @@ impl Output {
                 &mut float,
             )?;
             let float = float.ok_or_else(Error::empty)?;
+            crate::card_ledger::watch_committed(&float, crate::card_ledger::FFX);
             let mut packed: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
                 &heap,
@@ -200,6 +201,7 @@ impl Output {
                 &mut packed,
             )?;
             let packed = packed.ok_or_else(Error::empty)?;
+            crate::card_ledger::watch_committed(&packed, crate::card_ledger::FFX);
             let srv: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -207,6 +209,7 @@ impl Output {
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })?;
+            crate::card_ledger::watch_views(&srv);
             device.CreateShaderResourceView(&float, None, srv.GetCPUDescriptorHandleForHeapStart());
             Ok(Self {
                 float,

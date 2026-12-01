@@ -72,6 +72,9 @@ pub mod queue;
 #[cfg(windows)]
 mod record_timing;
 pub mod resource;
+mod follow;
+#[cfg(windows)]
+mod card_ledger;
 pub mod root;
 #[cfg(windows)]
 mod sampler;
@@ -89,7 +92,7 @@ mod texture;
 #[cfg(windows)]
 mod texture_store;
 #[cfg(windows)]
-pub use texture_store::use_texture_store;
+pub use texture_store::{WarmStats, use_texture_store, warm_textures};
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
@@ -109,7 +112,7 @@ pub use wcskip::{title_memory_piece, title_memory_reserved};
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    MapRedundant, map_skip_same, page_notices_lean, title_memory_committed, title_memory_reading,
+    MapCall, MapRedundant, map_skip_same, page_notices_lean, set_title_memory_realizer, title_memory_call, title_memory_committed, title_memory_reading, title_memory_shown,
     title_memory_mapped, title_memory_redundant, title_memory_redundant_snapshot, title_memory_remapped,
     title_memory_remapping, title_memory_remapping_ranges, title_memory_written, title_pages_written,
     writing as kernel_will_write,

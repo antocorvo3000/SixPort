@@ -1074,7 +1074,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ToUnicodeEx,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1089,6 +1089,53 @@ mod host {
     };
 
     use super::*;
+
+    /// The character key `vk` (scan code `scan`) gives with the keys `held`
+    /// down and caps lock as `caps`, in the keyboard layout of this thread,
+    /// as a reading's code point; and whether it is a dead key (its accent
+    /// is the code point). 0 for a key that gives none (F keys, arrows,
+    /// modifiers). Asked without changing the layout's dead-key state, so
+    /// a reading taken every frame does not eat the user's accents.
+    pub(super) fn code_point(vk: u8, scan: u32, held: &[u8], caps: bool) -> (u32, bool) {
+        /// `ToUnicodeEx`: leave the keyboard state as it is.
+        const NO_STATE_CHANGE: u32 = 4;
+        let mut state = [0u8; 256];
+        for &key in held {
+            state[usize::from(key)] = 0x80;
+        }
+        // The generic modifiers from the left and right ones the reading holds.
+        for (generic, left, right) in [(0x10, 0xA0, 0xA1), (0x11, 0xA2, 0xA3), (0x12, 0xA4, 0xA5)] {
+            if state[left] != 0 || state[right] != 0 {
+                state[generic] = 0x80;
+            }
+        }
+        if caps {
+            state[0x14] |= 1;
+        }
+        let mut out = [0u16; 4];
+        // SAFETY: a full keyboard state and a sized buffer; the layout of
+        // this thread (0: the current one).
+        let n = unsafe {
+            ToUnicodeEx(
+                u32::from(vk),
+                scan & 0xff,
+                state.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as i32,
+                NO_STATE_CHANGE,
+                GetKeyboardLayout(0),
+            )
+        };
+        match n {
+            1 => (u32::from(out[0]), false),
+            -1 => (u32::from(out[0]), true),
+            2.. => char::decode_utf16(out[..2].iter().copied())
+                .next()
+                .and_then(Result::ok)
+                .map_or((0, false), |c| (u32::from(c), false)),
+            _ => (0, false),
+        }
+    }
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -1191,14 +1238,15 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            // SAFETY: plain query (the caps lock toggle).
+            let caps = unsafe { GetKeyState(0x14) } & 1 != 0;
+            let held = down.clone();
             down.into_iter()
-                .map(|vk| KeyState {
+                .map(|vk| {
                     // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                    virtual_key: vk,
-                    // shortcut: no characters (code point 0);
-                    // the title reads scan codes and virtual keys only.
-                    ..Default::default()
+                    let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                    let (code_point, dead_key) = code_point(vk, scan_code, &held, caps);
+                    KeyState { scan_code, code_point, virtual_key: vk, dead_key }
                 })
                 .collect()
         }
@@ -1288,6 +1336,26 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod key_tests {
+    #[test]
+    fn keys_read_with_their_characters() {
+        let scan = |vk: u32| unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(vk, windows_sys::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_VSC_EX)
+        };
+        // A letter, alone and with a shift held (left shift, as devices report it).
+        assert_eq!(super::host::code_point(0x41, scan(0x41), &[0x41], false), (u32::from('a'), false));
+        assert_eq!(super::host::code_point(0x41, scan(0x41), &[0xA0, 0x41], false), (u32::from('A'), false));
+        assert_eq!(super::host::code_point(0x41, scan(0x41), &[0x41], true), (u32::from('A'), false));
+        // Space and a digit give their characters on any layout.
+        assert_eq!(super::host::code_point(0x20, scan(0x20), &[0x20], false), (u32::from(' '), false));
+        // Keys without a character: F1, the left arrow, a shift alone.
+        assert_eq!(super::host::code_point(0x70, scan(0x70), &[0x70], false), (0, false));
+        assert_eq!(super::host::code_point(0x25, scan(0x25), &[0x25], false), (0, false));
+        assert_eq!(super::host::code_point(0xA0, scan(0xA0), &[0xA0], false), (0, false));
     }
 }
 

@@ -453,9 +453,73 @@ pub(crate) fn with_landing_view<T>(
     Some((use_view(view.0 + offset as usize)?, aliases))
 }
 
+/// Since the start: reads of title memory done through the section's own
+/// view ([`read_through_section`]), and their bytes.
+pub(crate) static SECTION_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Copies title memory `[src, src + len)` into `dst` through a view of the
+/// physical pages of our own, when the title shows all of it as one run of
+/// one section: a plain copy, no kernel call. The title's own views are
+/// mapped anew at every change of mapping, so a copy through them (the
+/// kernel's `ReadProcessMemory`) faults each page it touches first, and the
+/// faults and the kernel's copy wait for the lock of the address space the
+/// title's mapping calls take: while the world loaded, run 293 copied
+/// 171-361 MB a frame in 0.5-1.7 s of CPU while each mapping call took
+/// 150-1900 us. The section's own view stays mapped for good, so its pages
+/// fault once. False (nothing copied) for memory that is not such a run.
+/// The views' lock is held through the copy: the runtime takes it to
+/// record a view it maps or forget one it unmaps, so the pages read are
+/// the ones the title shows at `src` for the whole copy.
+pub(crate) fn read_through_section(src: usize, dst: *mut u8, len: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 {
+        return false;
+    }
+    let mut v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, src, len) else {
+        return false;
+    };
+    let Some(&(_, bytes, _)) = v.sections.iter().find(|s| s.0 == section) else {
+        return false;
+    };
+    if offset.checked_add(len as u64).is_none_or(|end| end > bytes) {
+        return false;
+    }
+    let view = v.landing.entry(section).or_insert_with(|| {
+        // SAFETY: the runtime holds the section handle for each recorded
+        // view and commits its pages before publishing that view.
+        LandingView(unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize)
+    });
+    if view.0 == 0 {
+        return false;
+    }
+    // A copy that fails where a page cannot be read (a page the views say
+    // is shown but that is not committed) instead of faulting: the caller
+    // then asks the kernel, as before.
+    crate::safecopy::install();
+    // SAFETY: the section's view holds all of `[offset, offset + len)` and
+    // stays mapped while the views' lock is held; a page of it that cannot
+    // be read fails the copy; `dst` is the caller's `len` writable bytes.
+    if !unsafe { crate::safecopy::copy(dst, (view.0 + offset as usize) as *const u8, len) } {
+        return false;
+    }
+    SECTION_READS[0].fetch_add(1, Relaxed);
+    SECTION_READS[1].fetch_add(len as u64, Relaxed);
+    true
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    let began = std::time::Instant::now();
+    struct Timed(std::time::Instant);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            crate::watch::REMAP_NOTES[1]
+                .fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _timed = Timed(began);
     {
         let mut v = views();
         v.views.insert(at, (len, section, offset));
@@ -466,7 +530,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped(at, section, offset, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):

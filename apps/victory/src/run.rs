@@ -148,6 +148,11 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // Scheduled stack dumps (`VICTORY_STACKS`) in every build: where the
+    // title's threads wait while the world loads. Nothing without the
+    // variable.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::dump_stacks_on_schedule();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

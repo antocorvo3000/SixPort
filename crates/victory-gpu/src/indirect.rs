@@ -370,7 +370,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 /// Keep the private clamp scratch readable until the next clamp or list close.
 pub(crate) fn carry_scratch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SCRATCH_STAY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::barriers::lean_or("VICTORY_INDIRECT_SCRATCH_STAY"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,8 +390,17 @@ fn clamp_into(
     let recorded = list.clock_span(crate::host::card_clock::Kind::Indirect, || {
         record_clamp_from(c, Some(&list.list), &list.list, (&dst, before), budget, src, count, spec, how)
     });
-    if recorded && carry {
-        list.indirect_scratch_readable(&dst);
+    if recorded {
+        #[cfg(feature = "diagnostics")]
+        let waits = crate::copystat::barrier_test() & 2 == 0;
+        #[cfg(not(feature = "diagnostics"))]
+        let waits = true;
+        if waits {
+            list.clear_uav_write_keys(&[], true);
+        }
+        if carry {
+            list.indirect_scratch_readable(&dst);
+        }
     }
     recorded.then_some(dst)
 }
@@ -619,6 +628,13 @@ pub(crate) fn open_batch(
         batch::record(c, Some(&list.list), &list.list, (&dst, before), budget, sources, jobs);
         true
     });
+    #[cfg(feature = "diagnostics")]
+    let waits = crate::copystat::barrier_test() & 2 == 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let waits = true;
+    if waits {
+        list.clear_uav_write_keys(&[], true);
+    }
     // SAFETY: `at` is `batch::TABLE` bytes of mapped upload memory owned by
     // `list` until reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))

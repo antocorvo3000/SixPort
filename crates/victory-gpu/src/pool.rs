@@ -467,11 +467,38 @@ pub(crate) fn line(frames: f64) {
     let [textures, refused, staging, staging_refused] = [0, 1, 2, 3].map(|i| COUNT[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "textures placed in blocks per frame (VICTORY_TEXTURE_POOL): {textures:.1} ({refused:.1} made as before), staging \
-         buffers {staging:.1} ({staging_refused:.1} as before); blocks held: {} of textures, {} of staging ({} MiB each)",
+         buffers {staging:.1} ({staging_refused:.1} as before); blocks held: {} of textures, {} of staging ({} MiB each); \
+         textures hold {} MiB of theirs",
         lock(&TEXTURES).blocks(),
         lock(&STAGING).blocks(),
         block_bytes() >> 20,
+        HELD.load(Ordering::Relaxed) >> 20,
     );
+}
+
+/// Whether the free bytes of the texture blocks count as room
+/// (`VICTORY_POOL_FREE_ROOM`, on; `0`: off, as before).
+fn free_room_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FREE_ROOM").is_none_or(|v| v != "0"))
+}
+
+/// Bytes of the texture blocks that no texture holds now, the pieces
+/// resting included (they are free again within [`REST`]).
+///
+/// The card counts a block whole for as long as it is held, and one is let
+/// go only once nothing at all lies in it: letting a texture go frees no
+/// card memory, it frees a piece that the next texture takes. Run 273 held
+/// 96 blocks (6,144 MB) for 1.6 GB of live copies of textures; counted as
+/// used, they kept the card at 98 % of its budget, the texture queue
+/// refused new copies for minutes and the LRU let 43,000 copies go and made
+/// them again without bringing the card down by a byte.
+pub(crate) fn textures_free() -> u64 {
+    if !textures_on() || !free_room_on() {
+        return 0;
+    }
+    let blocks = lock(&TEXTURES).blocks() as u64 * block_bytes();
+    blocks.saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the panel: blocks of textures and of staging buffers, in MiB.
@@ -493,6 +520,13 @@ fn block(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, flags: D3D12_HEAP_FLAGS) 
     // SAFETY: plain creation.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
         tracing::warn!(error = %e, kind = kind.0, "no block of memory for the texture pool");
+    }
+    // Upload blocks are not the card's local memory. A default block is:
+    // every texture placed in it adds no bytes of its own.
+    if kind == D3D12_HEAP_TYPE_DEFAULT
+        && let Some(heap) = heap.as_ref()
+    {
+        crate::card_ledger::watch_heap(heap, crate::card_ledger::POOL_HEAP);
     }
     heap
 }
@@ -604,16 +638,24 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+/// The private data a placed resource holds so its piece returns to the pool.
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `resource` was placed in a pool block. Its card memory is the
+/// block's heap, not an allocation of its own.
+pub(crate) fn placed_in_block(resource: &ID3D12Resource) -> bool {
+    crate::card_ledger::holds_interface(resource, &RECLAIM_KEY)
+}
+
 /// Makes `resource` give `piece` back to `pool` when the last reference to
 /// it goes.
 fn give_back_with(resource: &ID3D12Resource, piece: Piece, pool: &'static Mutex<Pool<ID3D12Heap>>, held: Option<&'static AtomicU64>) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pool, held }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if resource.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(&RECLAIM_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a resource that may be alive.
             std::mem::forget(object);
@@ -639,6 +681,12 @@ pub(crate) unsafe fn texture(
     }
     room(host);
     let device = &host.device;
+    // No new block past 97 % of the card's budget by its own count: the
+    // free bytes of the blocks count as room (`textures_free`), so the
+    // queue may ask for more than they hold; a texture that fits in none
+    // is made as before then, at its own size, not 64 MiB.
+    let grow = !free_room_on()
+        || host.video_memory().is_none_or(|[budget, used, ..]| used.saturating_add(block_bytes()) <= budget / 100 * 97);
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
     // At multiples of 64 KiB, as every texture of its own.
@@ -649,7 +697,7 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        block(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES)
+        grow.then(|| block(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES)).flatten()
     });
     let Some((piece, heap, _)) = taken else {
         COUNT[1].fetch_add(1, Ordering::Relaxed);

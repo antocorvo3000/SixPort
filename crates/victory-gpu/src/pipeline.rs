@@ -492,6 +492,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Draws held for a pipeline since the last frame line.
+#[cfg(windows)]
+pub(crate) fn log_hold() {
+    make::log_hold();
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -688,6 +694,15 @@ fn hand_out_inner(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
+        // Who made it: the structure builder's own module, or the title.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(
+                key = %host.key,
+                made_by = %crate::object::calling_modules(3),
+                "a compute pipeline taken for the ray-tracing structure builder (its program reads a spilled user-data table)"
+            );
+        }
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
@@ -871,6 +886,133 @@ fn read_stream(
         at += size;
     }
     (shaders, graphics)
+}
+
+/// One derived graphics description. The title's caller (the return at
+/// `+0x247a5c8`) stores an array of these: a `u32` type, then the state at
+/// `+4`, in a slot of `0x14c` bytes. That is the blend description, the
+/// largest of these states, plus the type. Rasterizer and depth/stencil
+/// use the same `+4` placement and the sizes already checked in `host`.
+#[cfg(windows)]
+const DERIVED_STRIDE: usize = 0x14c;
+
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC, D3D12_RASTERIZER_DESC,
+    };
+    assert!(4 + size_of::<D3D12_BLEND_DESC>() == DERIVED_STRIDE);
+    assert!(4 + size_of::<D3D12_DEPTH_STENCIL_DESC>() <= DERIVED_STRIDE);
+    assert!(4 + size_of::<D3D12_RASTERIZER_DESC>() <= DERIVED_STRIDE);
+};
+
+/// How many derived states one call may replace. The title's caller stacks
+/// a handful, one of each state at most.
+#[cfg(windows)]
+const DERIVED_MOST: u32 = 16;
+
+/// Times an unexpressible derived state was logged. Each type is logged once.
+#[cfg(windows)]
+static UNEXPRESSED_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+fn log_unexpressed(kind: u32, count: u32, source: This, descs: *const u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&kind) {
+        return;
+    }
+    seen.push(kind);
+    drop(seen);
+    UNEXPRESSED_LOGS.fetch_add(1, Relaxed);
+    tracing::warn!(
+        kind,
+        count,
+        source = ?source,
+        descs = ?descs,
+        "derived graphics state this layer cannot express on the host device"
+    );
+}
+
+/// Device method 0x1b8: a graphics pipeline derived from one this layer
+/// created, with the named states replaced. The source's shaders are the
+/// ones already translated; nothing is translated again.
+///
+/// State types: 0 depth/stencil, 1 rasterizer, 2 blend, 3 sample mask.
+/// Pixel shader options, depth/stencil options, shader limits and
+/// tessellation parameters (4, 5, 6, 7), and any other type, are logged
+/// once and the call fails with `E_INVALIDARG`. Type 5's bytes in the
+/// title's call are sixteen zero bytes, the stencil masks and a zero
+/// dword, which is not a host depth-bounds enable, so they are not applied.
+pub(crate) extern "system" fn create_derived_graphics(
+    _: This,
+    source: This,
+    count: u32,
+    descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, count, descs, iid);
+        crate::object::E_NOTIMPL
+    }
+    #[cfg(windows)]
+    {
+        derive_graphics(source, count, descs, iid, out)
+    }
+}
+
+#[cfg(windows)]
+fn derive_graphics(
+    source: This,
+    count: u32,
+    descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if out.is_null() || source.is_null() || count > DERIVED_MOST || (count > 0 && descs.is_null())
+    {
+        return E_INVALIDARG;
+    }
+    let source_p = pipeline(source);
+    let Some(graphics) = source_p.host.graphics.as_deref() else {
+        return E_INVALIDARG;
+    };
+    let mut refused = false;
+    for i in 0..count {
+        // SAFETY: `count` descriptions of `DERIVED_STRIDE` begin at `descs`.
+        let kind = unsafe {
+            descs
+                .add((i as usize) * DERIVED_STRIDE)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        if !matches!(kind, 0 | 1 | 2 | 3) {
+            log_unexpressed(kind, count, source, descs);
+            refused = true;
+        }
+    }
+    if refused {
+        return E_INVALIDARG;
+    }
+    let mut state = graphics.duplicate();
+    for i in 0..count {
+        // SAFETY: the kind was checked; the state follows the type at +4.
+        let at = unsafe { descs.add((i as usize) * DERIVED_STRIDE) };
+        let kind = unsafe { at.cast::<u32>().read_unaligned() };
+        let applied = unsafe { state.apply_derived(kind, at.add(4)) };
+        if !applied {
+            log_unexpressed(kind, count, source, descs);
+            return E_INVALIDARG;
+        }
+    }
+    hand_out(source_p.shaders.clone(), Some(Box::new(state)), iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1275,5 +1417,349 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    fn same_bytes<T>(a: &T, b: &T) -> bool {
+        // SAFETY: both values are plain descriptions of one type.
+        unsafe {
+            let n = size_of::<T>();
+            std::slice::from_raw_parts((a as *const T).cast::<u8>(), n)
+                == std::slice::from_raw_parts((b as *const T).cast::<u8>(), n)
+        }
+    }
+
+    #[cfg(windows)]
+    fn put_pod<T>(dst: &mut [u8], value: &T) {
+        let n = size_of::<T>();
+        assert!(dst.len() >= n);
+        // SAFETY: `dst` has room for `value`'s bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping((value as *const T).cast::<u8>(), dst.as_mut_ptr(), n);
+        }
+    }
+
+    /// A stream pipeline with a known depth, rasterizer, blend, sample mask
+    /// and one input, so a derived pipeline can be compared field by field.
+    #[cfg(windows)]
+    fn graphics_source() -> This {
+        use std::ffi::CStr;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows::core::PCSTR;
+
+        let (ms, ps) = ([9u8; 7], [4u8; 5]);
+        let semantic = c"POSITION";
+        let element = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(semantic.as_ptr().cast()),
+            SemanticIndex: 2,
+            Format: DXGI_FORMAT(28),
+            InputSlot: 1,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        };
+        let mut stream = vec![0u8; 0x2b0];
+        {
+            let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            for (at, kind) in [
+                (0x10, 24u64),
+                (0x28, 2),
+                (0x40, 3),
+                (0x58, 4),
+                (0x70, 5),
+                (0x88, 8),
+                (0x1d8, 9),
+                (0x1e0, 10),
+                (0x210, 21),
+                (0x250, 17),
+                (0x260, 12),
+                (0x278, 14),
+                (0x280, 15),
+                (0x2a8, 16),
+            ] {
+                put(at, kind);
+            }
+            put(0x18, ms.as_ptr() as u64);
+            put(0x20, ms.len() as u64);
+            put(0x30, ps.as_ptr() as u64);
+            put(0x38, ps.len() as u64);
+            put(0x278, 14 | 3 << 32);
+            put(0x280, 15 | 28 << 32);
+            put(0x2a0, 1 << 32);
+        }
+        stream[0x1dc..0x1e0].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+        // Cull back, depth func less, depth-bounds enable. The input element
+        // is read while this stream is created, then owned by the pipeline.
+        stream[0x1e8..0x1ec].copy_from_slice(&3u32.to_le_bytes());
+        stream[0x21c..0x220].copy_from_slice(&2u32.to_le_bytes());
+        stream[0x248..0x24c].copy_from_slice(&1u32.to_le_bytes());
+        stream[0x268..0x270].copy_from_slice(&(std::ptr::from_ref(&element) as u64).to_le_bytes());
+        stream[0x270..0x274].copy_from_slice(&1u32.to_le_bytes());
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut source = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut source),
+            S_OK
+        );
+        let g = pipeline(source).host.graphics.as_deref().unwrap();
+        assert!(g.depth_bounds);
+        assert_eq!(g.sample_mask, 0x1111_1111);
+        assert_eq!(g.rasterizer.CullMode, D3D12_CULL_MODE_BACK);
+        assert_eq!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS);
+        assert_eq!(g.inputs.len(), 1);
+        assert_eq!(
+            unsafe { CStr::from_ptr(g.inputs[0].SemanticName.0.cast()) },
+            c"POSITION"
+        );
+        source
+    }
+
+    #[cfg(windows)]
+    fn derive_one<T>(source: This, kind: u32, state: &T) -> This {
+        let mut slot = vec![0u8; 0x14c];
+        slot[..4].copy_from_slice(&kind.to_le_bytes());
+        put_pod(&mut slot[4..], state);
+        let mut out = 0x11usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                source,
+                1,
+                slot.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut out
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        out
+    }
+
+    #[cfg(windows)]
+    fn assert_shared(source: This, derived: This) {
+        use std::ffi::CStr;
+        let a = pipeline(source);
+        let b = pipeline(derived);
+        assert_eq!(a.shaders.len(), b.shaders.len());
+        for (x, y) in a.shaders.iter().zip(&b.shaders) {
+            assert!(Arc::ptr_eq(x, y));
+            assert_eq!(x.container, y.container);
+        }
+        let (ag, bg) = (a.host.graphics.as_deref().unwrap(), b.host.graphics.as_deref().unwrap());
+        assert_eq!(ag.inputs[0].SemanticName.0, ag.names[0].as_ptr().cast());
+        assert_eq!(bg.inputs[0].SemanticName.0, bg.names[0].as_ptr().cast());
+        assert_ne!(ag.inputs[0].SemanticName.0, bg.inputs[0].SemanticName.0);
+        assert_eq!(
+            unsafe { CStr::from_ptr(bg.inputs[0].SemanticName.0.cast()) },
+            c"POSITION"
+        );
+        assert_eq!(bg.inputs[0].SemanticIndex, 2);
+        assert_eq!(bg.inputs[0].Format.0, 28);
+        assert_eq!(ag.topology, bg.topology);
+        assert!(same_bytes(&ag.targets, &bg.targets));
+        assert_eq!(ag.depth_format, bg.depth_format);
+        assert!(same_bytes(&ag.samples, &bg.samples));
+        assert_eq!(ag.strip_cut, bg.strip_cut);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn derived_graphics_replaces_one_state_and_shares_shaders() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let source = graphics_source();
+        let src = pipeline(source).host.graphics.as_deref().unwrap();
+
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            StencilEnable: false.into(),
+            StencilReadMask: 0x12,
+            StencilWriteMask: 0x34,
+            ..Default::default()
+        };
+        let derived = derive_one(source, 0, &depth);
+        assert_shared(source, derived);
+        let g = pipeline(derived).host.graphics.as_deref().unwrap();
+        assert!(same_bytes(&g.depth, &depth));
+        assert!(!g.depth_bounds);
+        assert!(same_bytes(&g.blend, &src.blend));
+        assert!(same_bytes(&g.rasterizer, &src.rasterizer));
+        assert_eq!(g.sample_mask, src.sample_mask);
+        assert_ne!(pipeline(source).host.key, pipeline(derived).host.key);
+
+        let raster = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            ..Default::default()
+        };
+        let derived = derive_one(source, 1, &raster);
+        assert_shared(source, derived);
+        let g = pipeline(derived).host.graphics.as_deref().unwrap();
+        assert!(same_bytes(&g.rasterizer, &raster));
+        assert!(!same_bytes(&g.rasterizer, &src.rasterizer));
+        assert!(same_bytes(&g.depth, &src.depth));
+        assert_eq!(g.depth_bounds, src.depth_bounds);
+        assert!(same_bytes(&g.blend, &src.blend));
+        assert_eq!(g.sample_mask, src.sample_mask);
+
+        let mut blend = src.blend;
+        blend.AlphaToCoverageEnable = true.into();
+        let derived = derive_one(source, 2, &blend);
+        assert_shared(source, derived);
+        let g = pipeline(derived).host.graphics.as_deref().unwrap();
+        assert!(same_bytes(&g.blend, &blend));
+        assert!(!same_bytes(&g.blend, &src.blend));
+        assert!(same_bytes(&g.depth, &src.depth));
+        assert!(same_bytes(&g.rasterizer, &src.rasterizer));
+        assert_eq!(g.depth_bounds, src.depth_bounds);
+        assert_eq!(g.sample_mask, src.sample_mask);
+
+        let mask = 0xA5A5_A5A5u32;
+        let derived = derive_one(source, 3, &mask);
+        assert_shared(source, derived);
+        let g = pipeline(derived).host.graphics.as_deref().unwrap();
+        assert_eq!(g.sample_mask, mask);
+        assert!(same_bytes(&g.blend, &src.blend));
+        assert!(same_bytes(&g.rasterizer, &src.rasterizer));
+        assert!(same_bytes(&g.depth, &src.depth));
+        assert_eq!(g.depth_bounds, src.depth_bounds);
+
+        let mut slots = vec![0u8; 0x14c * 2];
+        slots[..4].copy_from_slice(&1u32.to_le_bytes());
+        put_pod(&mut slots[4..], &raster);
+        slots[0x14c..0x14c + 4].copy_from_slice(&3u32.to_le_bytes());
+        put_pod(&mut slots[0x14c + 4..], &mask);
+        let mut both = 0x22usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                source,
+                2,
+                slots.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut both
+            ),
+            S_OK
+        );
+        assert_shared(source, both);
+        let g = pipeline(both).host.graphics.as_deref().unwrap();
+        assert!(same_bytes(&g.rasterizer, &raster));
+        assert_eq!(g.sample_mask, mask);
+        assert!(same_bytes(&g.blend, &src.blend));
+        assert!(same_bytes(&g.depth, &src.depth));
+        assert_eq!(g.depth_bounds, src.depth_bounds);
+
+        let mut clone = 0x33usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                source,
+                0,
+                std::ptr::null(),
+                &PIPELINE_IIDS[0],
+                &mut clone
+            ),
+            S_OK
+        );
+        assert_shared(source, clone);
+        let g = pipeline(clone).host.graphics.as_deref().unwrap();
+        assert_eq!(g.describe(), src.describe());
+        assert_eq!(pipeline(clone).host.key, pipeline(source).host.key);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn derived_graphics_refuses_a_state_the_host_cannot_express() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let source = graphics_source();
+        let before = UNEXPRESSED_LOGS.load(Relaxed);
+        let refuse = |kind: u32| {
+            let mut slot = vec![0u8; 0x14c];
+            slot[..4].copy_from_slice(&kind.to_le_bytes());
+            slot[4] = 1;
+            let mut out = 0x44usize as This;
+            let hr = create_derived_graphics(
+                std::ptr::null(),
+                source,
+                1,
+                slot.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, E_INVALIDARG);
+            assert!(out.is_null());
+        };
+        refuse(5);
+        assert_eq!(UNEXPRESSED_LOGS.load(Relaxed), before + 1);
+        refuse(5);
+        assert_eq!(UNEXPRESSED_LOGS.load(Relaxed), before + 1);
+        refuse(4);
+        refuse(6);
+        refuse(7);
+        assert_eq!(UNEXPRESSED_LOGS.load(Relaxed), before + 4);
+
+        let mut mixed = vec![0u8; 0x14c * 2];
+        mixed[0x14c..0x14c + 4].copy_from_slice(&5u32.to_le_bytes());
+        let mut out = 0x55usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                source,
+                2,
+                mixed.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut out
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert!(pipeline(source).host.graphics.as_deref().unwrap().depth_bounds);
+
+        let mut plain = std::ptr::null();
+        let none = || Bytecode {
+            code: std::ptr::null(),
+            size: 0,
+        };
+        let head = GraphicsHead {
+            root: std::ptr::null(),
+            stages: [none(), none(), none(), none(), none()],
+        };
+        assert_eq!(
+            create_graphics(std::ptr::null(), &head, &PIPELINE_IIDS[0], &mut plain),
+            S_OK
+        );
+        out = 0x66usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                plain,
+                0,
+                std::ptr::null(),
+                &PIPELINE_IIDS[0],
+                &mut out
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+
+        out = 0x77usize as This;
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &PIPELINE_IIDS[0],
+                &mut out
+            ),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
     }
 }

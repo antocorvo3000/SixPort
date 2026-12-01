@@ -12,6 +12,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod warm_textures;
 
 use std::path::PathBuf;
 
@@ -134,6 +136,9 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Detile texture-store fills left under the cache before running the title.
+    #[cfg(windows)]
+    WarmTextures,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -229,6 +234,8 @@ fn main() -> Result<()> {
         } => prebuild::run(paths, jobs),
         #[cfg(windows)]
         Command::Warm { limit, again, used, these } => warm::run(limit, again, used, these),
+        #[cfg(windows)]
+        Command::WarmTextures => warm_textures::run(),
         Command::Translate {
             paths,
             validate,

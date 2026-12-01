@@ -93,6 +93,7 @@ impl Default for GraphicsState {
 
 const _: () = assert!(size_of::<D3D12_BLEND_DESC>() == 0x148);
 const _: () = assert!(size_of::<D3D12_RASTERIZER_DESC>() == 0x2c);
+const _: () = assert!(size_of::<D3D12_DEPTH_STENCIL_DESC>() == 0x34);
 const _: () = assert!(size_of::<D3D12_DEPTH_STENCIL_DESC1>() == 0x38);
 
 impl GraphicsState {
@@ -176,6 +177,67 @@ impl GraphicsState {
                 Quality: quality,
             },
         })
+    }
+
+    /// A copy whose input names point into the copy.
+    pub(super) fn duplicate(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
+    /// Replaces one derived-pipeline state. `data` is the state at +4 of a
+    /// description: 0 depth/stencil (and depth bounds off, as stream type
+    /// 11), 1 rasterizer, 2 blend, 3 sample mask. Anything else is left
+    /// unchanged and reported as not applied.
+    ///
+    /// # Safety
+    /// `data` has the bytes of that state for `kind`.
+    pub(super) unsafe fn apply_derived(&mut self, kind: u32, data: *const u8) -> bool {
+        // SAFETY: the caller passes the state's bytes.
+        unsafe {
+            match kind {
+                0 => {
+                    self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
+                    self.depth_bounds = false;
+                    true
+                }
+                1 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    true
+                }
+                2 => {
+                    self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned();
+                    true
+                }
+                3 => {
+                    self.sample_mask = data.cast::<u32>().read_unaligned();
+                    true
+                }
+                _ => false,
+            }
+        }
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4

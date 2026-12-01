@@ -708,7 +708,9 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        let card = card?;
+        crate::card_ledger::watch_committed(&card, crate::card_ledger::PANEL);
+        Some(Buffers { format, scale, pitch, uploads, card, turn: 0, fresh: false, uploaded: false })
     }
 
     fn write(&mut self, snap: &Snapshot) {

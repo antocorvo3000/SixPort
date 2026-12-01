@@ -158,6 +158,7 @@ fn run(
             &mut sum,
         )?;
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
+        crate::card_ledger::watch_committed(&sum, crate::card_ledger::AWAKE);
         let allocator: ID3D12CommandAllocator =
             device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = [None, None];

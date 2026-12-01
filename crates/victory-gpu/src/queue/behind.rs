@@ -560,14 +560,25 @@ impl Work for Job {
     }
 
     fn send_before(&self, next: &Job) -> bool {
-        if !matches!(next, Job::Run(..)) || !early_submit() || crate::host::joins().0 < 2 {
+        let feed = overlap_feed();
+        let early = early_submit();
+        let joins = crate::host::joins().0;
+        if !matches!(next, Job::Run(..)) || !(early || feed) || joins < 2 {
             return false;
         }
-        let early = crate::host::host().is_some_and(|host| host.submission_queue_empty());
-        if early {
+        // Off, this is the empty-queue check alone. On, depth 1 still sends.
+        let depth = crate::host::host().and_then(|host| {
+            if feed {
+                host.submission_queue_depth()
+            } else {
+                host.submission_queue_empty().then_some(0)
+            }
+        });
+        let send = send_current_first(true, joins, depth, early, feed);
+        if send {
             EARLY_SENDS.fetch_add(1, Relaxed);
         }
-        early
+        send
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -741,6 +752,29 @@ fn early_submit() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_EARLY").is_some_and(|v| v == "1"))
 }
 
+/// Send the current part before preparing the next one while the card is
+/// holding at most the part already in flight (`VICTORY_OVERLAP_FEED=1`).
+/// Off, only [`early_submit`] on an empty queue does that.
+fn overlap_feed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OVERLAP_FEED").is_some_and(|v| v == "1"))
+}
+
+/// Whether the part in hand goes to the card before the next run is prepared.
+/// `depth` is how many host submissions the card has not finished, or `None`
+/// when that is not known (the lock is busy, or the device was removed).
+/// `feed` sends at depth 0 or 1. Without it, only an empty queue sends, and
+/// only when `early` is set.
+fn send_current_first(next_is_run: bool, joins: usize, depth: Option<u64>, early: bool, feed: bool) -> bool {
+    if !next_is_run || joins < 2 {
+        return false;
+    }
+    let Some(depth) = depth else {
+        return false;
+    };
+    if feed { depth <= 1 } else { early && depth == 0 }
+}
+
 fn signal_boundaries() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -825,6 +859,7 @@ pub(super) fn on() -> bool {
                 // SAFETY: this thread's own priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             }
+            crate::shadow::fast_host_thread(2);
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -1012,7 +1047,13 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
-    if early_submit() {
+    if overlap_feed() {
+        let early = EARLY_SENDS.swap(0, Relaxed) as f64 / frames;
+        tracing::info!(
+            "submission parts sent before preparing the next part: {early:.1} per frame \
+             (VICTORY_OVERLAP_FEED=1, while at most one submission is still on the card)"
+        );
+    } else if early_submit() {
         let early = EARLY_SENDS.swap(0, Relaxed) as f64 / frames;
         tracing::info!("submission parts sent before preparing the next part: {early:.1} per frame (VICTORY_SUBMIT_EARLY=1)");
     }
@@ -1097,7 +1138,9 @@ mod tests {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
         }
         fn send_before(&self, next: &T) -> bool {
-            matches!((self, next), (T::Group(names, ..), T::Group(..)) if names == &["early"])
+            let named = matches!((self, next), (T::Group(names, ..), T::Group(..)) if names == &["early"]);
+            let asked = SPLIT.with(|s| s.get()) && matches!((self, next), (T::Group(..), T::Group(..)));
+            named || asked
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1169,6 +1212,64 @@ mod tests {
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct ResetSplit;
+    impl Drop for ResetSplit {
+        fn drop(&mut self) {
+            SPLIT.with(|s| s.set(false));
+        }
+    }
+
+    #[test]
+    fn overlap_feed_sends_only_while_the_card_queue_is_thin() {
+        for depth in [Some(2u64), Some(3), Some(8)] {
+            assert!(!send_current_first(true, 4, depth, true, false));
+            assert!(!send_current_first(true, 4, depth, false, false));
+            assert!(!send_current_first(true, 4, depth, true, true));
+            assert!(!send_current_first(true, 4, depth, false, true));
+        }
+        assert!(send_current_first(true, 2, Some(0), true, false));
+        assert!(!send_current_first(true, 2, Some(0), false, false));
+        assert!(send_current_first(true, 2, Some(0), false, true));
+        assert!(send_current_first(true, 2, Some(0), true, true));
+        assert!(!send_current_first(true, 2, Some(1), true, false));
+        assert!(!send_current_first(true, 2, Some(1), false, false));
+        assert!(send_current_first(true, 2, Some(1), true, true));
+        assert!(send_current_first(true, 2, Some(1), false, true));
+        assert!(!send_current_first(true, 4, None, true, true));
+        assert!(!send_current_first(true, 4, None, true, false));
+        assert!(!send_current_first(true, 1, Some(0), true, true));
+        assert!(!send_current_first(true, 0, Some(0), true, false));
+        assert!(!send_current_first(false, 4, Some(0), true, true));
+    }
+
+    /// Sending the current part before the next one changes the groups, not
+    /// the order of the runs or the fence they leave behind.
+    #[test]
+    fn feed_changes_grouping_and_keeps_run_and_signal_order() {
+        let run = |split| {
+            let _reset = ResetSplit;
+            SPLIT.with(|s| s.set(split));
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            let f = fence();
+            let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+            lane.push(1, [part("a"), T::Signal(f, 1, log.clone()), part("b"), part("c")]);
+            look(&lane);
+            let grouped = log.lock().unwrap().clone();
+            let flat: Vec<String> = grouped.iter().flat_map(|s| s.split('+').map(|p| p.to_string())).collect();
+            (grouped, flat, value(f))
+        };
+        let off = run(false);
+        let on = run(true);
+        assert_eq!(off.1, ["a", "b", "c"]);
+        assert_eq!(on.1, off.1);
+        assert_eq!(off.2, 1);
+        assert_eq!(on.2, 1);
+        assert_eq!(off.0, ["a+b+c"]);
+        assert_eq!(on.0, ["a", "b", "c"]);
     }
 
     #[test]

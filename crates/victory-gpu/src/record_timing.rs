@@ -158,7 +158,21 @@ pub(crate) enum Stage {
     SubmitDeferredCopyPreFlush,
     SubmitDeferredRefreshAdd,
     SubmitDeferredGpuWrite,
+    SubmitDeferredGpuWriteCollect,
+    SubmitDeferredGpuWriteDeclare,
+    SubmitDeferredGpuWriteRefresh,
     SubmitDeferredTexSetup,
+    SubmitDeferredFillSetup,
+    SubmitDeferredFillLaunch,
+    SubmitDeferredCopySetup,
+    SubmitDeferredRunSetup,
+    SubmitDeferredFinalFlush,
+    WatchReadLock,
+    WatchCoverage,
+    WatchCleanNotes,
+    WatchAnswerNotes,
+    WatchAskingHold,
+    WatchGuardLookup,
     SubmitPreludePlan,
     SubmitPreludeRecord,
     SubmitCardDeclared,
@@ -169,9 +183,18 @@ pub(crate) enum Stage {
     SubmitCardStepsRecord,
     SubmitQueueExecute,
     SubmitQueueBook,
+    SubmitPlanFold,
+    SubmitPlanAsked,
+    SubmitStalePrep,
+    SubmitStaleSetup,
+    SubmitStaleScanWork,
+    SubmitStaleCollect,
+    SubmitFrontSetup,
+    SubmitFrontAskAhead,
+    SubmitFrontExecute,
 }
 
-const STAGE_COUNT: usize = Stage::SubmitQueueBook as usize + 1;
+const STAGE_COUNT: usize = Stage::SubmitFrontExecute as usize + 1;
 
 static CALLS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
 static NS: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
@@ -187,6 +210,27 @@ static REFRESH_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 static REFRESH_COPY_WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 static REFRESH_COPY_SUB_4K: AtomicU64 = AtomicU64::new(0);
 static REFRESH_COPY_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
+static PLAN_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+pub(crate) fn add_plan_stats(steps: u64, shadows: u64, asked_spans: u64) {
+    if !enabled() {
+        return;
+    }
+    if steps != 0 {
+        PLAN_STATS[0].fetch_add(steps, Ordering::Relaxed);
+    }
+    if shadows != 0 {
+        PLAN_STATS[1].fetch_add(shadows, Ordering::Relaxed);
+    }
+    if asked_spans != 0 {
+        PLAN_STATS[2].fetch_add(asked_spans, Ordering::Relaxed);
+    }
+}
+
+fn take_plan_stats() -> [u64; 3] {
+    std::array::from_fn(|i| PLAN_STATS[i].swap(0, Ordering::Relaxed))
+}
 
 /// Per-submission counters for `snapshots and card setup` reported on the
 /// `submit preparation wall` line when `VICTORY_RECORD_TIMING=1`.
@@ -891,7 +935,15 @@ pub(crate) fn log(frames: f64) {
     let (_, d_copy_preflush_ns) = take_stage(Stage::SubmitDeferredCopyPreFlush);
     let (d_ref_add_cnt, d_ref_add_ns) = take_stage(Stage::SubmitDeferredRefreshAdd);
     let (d_gpu_write_cnt, d_gpu_write_ns) = take_stage(Stage::SubmitDeferredGpuWrite);
-    let (_, d_tex_setup_ns) = take_stage(Stage::SubmitDeferredTexSetup);
+    let (_, d_gpu_collect_ns) = take_stage(Stage::SubmitDeferredGpuWriteCollect);
+    let (_, d_gpu_declare_ns) = take_stage(Stage::SubmitDeferredGpuWriteDeclare);
+    let (_, d_gpu_refresh_ns) = take_stage(Stage::SubmitDeferredGpuWriteRefresh);
+    let (d_tex_setup_cnt, d_tex_setup_ns) = take_stage(Stage::SubmitDeferredTexSetup);
+    let (d_fill_setup_cnt, d_fill_setup_ns) = take_stage(Stage::SubmitDeferredFillSetup);
+    let (d_fill_launch_cnt, d_fill_launch_ns) = take_stage(Stage::SubmitDeferredFillLaunch);
+    let (d_copy_setup_cnt, d_copy_setup_ns) = take_stage(Stage::SubmitDeferredCopySetup);
+    let (d_run_setup_cnt, d_run_setup_ns) = take_stage(Stage::SubmitDeferredRunSetup);
+    let (_, d_final_flush_ns) = take_stage(Stage::SubmitDeferredFinalFlush);
     let (_, prel_plan_ns) = take_stage(Stage::SubmitPreludePlan);
     let (_, prel_rec_ns) = take_stage(Stage::SubmitPreludeRecord);
     let (_, card_decl_ns) = take_stage(Stage::SubmitCardDeclared);
@@ -1051,34 +1103,110 @@ pub(crate) fn log(frames: f64) {
             ms(flush.saturating_sub(accounted)),
         );
     }
+    let other_steps_ns =
+        deferred_steps_ns.saturating_sub(flush_ns + deferred_tex_ns + deferred_copy_ns + deferred_host_ns);
+    let d_gpu_setup_ns = d_gpu_write_ns.saturating_sub(d_gpu_refresh_ns);
+    let other_accounted_ns = d_ref_add_ns
+        + d_fill_setup_ns
+        + d_fill_launch_ns
+        + d_copy_setup_ns
+        + d_gpu_setup_ns
+        + d_gpu_declare_ns
+        + d_tex_setup_ns
+        + d_run_setup_ns
+        + d_final_flush_ns;
+    let other_loop_ns = other_steps_ns.saturating_sub(other_accounted_ns);
     tracing::info!(
         "deferred preparation wall ms/frame: {:.2} steps and final flush, of those {:.0} refresh flushes {:.2} ms \
          ({:.2} ranges/flush, {:.1} KB/flush, {:.0} could join previous, {:.0} parallel [{:.0} 2-3 entries], {:.0} ask_ahead skipped, VICTORY_PREP_WATCH_PARALLEL={}), \
-         {:.2} texture batches and checks, {:.2} CPU copy/fill, {:.2} host callbacks, {:.2} other steps; {:.2} preludes; {:.2} list assembly and other",
+         {:.2} texture batches and checks, {:.2} CPU copy/fill, {:.2} host callbacks, {:.2} other steps \
+         [refresh add {:.0}: {:.2}, fill setup {:.0}: {:.2} + launch {:.0}: {:.2}, copy setup {:.0}: {:.2}, \
+          gpu_write {:.0}: {:.2} (setup {:.2}, declare {:.2}), tex setup {:.0}: {:.2}, run/host setup {:.0}: {:.2}, \
+          final flush {:.2}, loop/other {:.2}, VICTORY_STEPS_LEAN={}]; \
+         {:.2} preludes; {:.2} list assembly and other",
         ms(deferred_steps_ns), cnt(flush_cnt), ms(flush_ns),
         flush_ranges_per, flush_kb_per, cnt(flush_joinable),
         cnt(pw_parallel_flushes), cnt(pw_small_parallel), cnt(pw_ask_ahead_skipped),
         u8::from(crate::watch::prep_watch_parallel()),
         ms(deferred_tex_ns), ms(deferred_copy_ns), ms(deferred_host_ns),
-        ms(deferred_steps_ns.saturating_sub(flush_ns + deferred_tex_ns + deferred_copy_ns + deferred_host_ns)),
+        ms(other_steps_ns),
+        cnt(d_ref_add_cnt), ms(d_ref_add_ns),
+        cnt(d_fill_setup_cnt), ms(d_fill_setup_ns),
+        cnt(d_fill_launch_cnt), ms(d_fill_launch_ns),
+        cnt(d_copy_setup_cnt), ms(d_copy_setup_ns),
+        cnt(d_gpu_write_cnt), ms(d_gpu_setup_ns + d_gpu_declare_ns),
+        ms(d_gpu_setup_ns), ms(d_gpu_declare_ns),
+        cnt(d_tex_setup_cnt), ms(d_tex_setup_ns),
+        cnt(d_run_setup_cnt), ms(d_run_setup_ns),
+        ms(d_final_flush_ns), ms(other_loop_ns),
+        u8::from(crate::host::steps_lean()),
         ms(prel_ns), ms(deferred_ns.saturating_sub(deferred_steps_ns + prel_ns)),
     );
     tracing::info!(
         "submit rest split per frame (VICTORY_PREP_REST={}): copy {:.0}: {:.2} ms (preflush {:.2}), fill {:.0}: {:.2} ms, \
-         refresh add {:.0}: {:.2} ms, gpu_write {:.0}: {:.2} ms, tex setup {:.2} ms; prelude (plan {:.2}, record {:.2}); \
+         refresh add {:.0}: {:.2} ms, gpu_write {:.0}: {:.2} ms (actual refresh {:.2}, collect {:.2}, batch setup {:.2}, declaration {:.2} separately), \
+         tex setup {:.2} ms; prelude (plan {:.2}, record {:.2}); \
          card_steps (scan {:.2}, record {:.2}); card_before (decl {:.2}, dirty {:.2}, record {:.2}, plan {:.2}); \
          late queue (exec {:.2}, book {:.2}); rest[batches {:.0}, ops {:.0}, async_fills {:.0}, tex_ov {:.0}, preludes {:.0}, reused_allocs {:.0}]",
         u8::from(crate::host::prep_rest()),
         cnt(d_cpu_copy_cnt), ms(d_cpu_copy_ns), ms(d_copy_preflush_ns),
         cnt(d_fill_cnt), ms(d_fill_ns),
         cnt(d_ref_add_cnt), ms(d_ref_add_ns),
-        cnt(d_gpu_write_cnt), ms(d_gpu_write_ns),
+        cnt(d_gpu_write_cnt), ms(d_gpu_write_ns), ms(d_gpu_refresh_ns), ms(d_gpu_collect_ns),
+        ms(d_gpu_write_ns.saturating_sub(d_gpu_refresh_ns + d_gpu_collect_ns)), ms(d_gpu_declare_ns),
         ms(d_tex_setup_ns),
         ms(prel_plan_ns), ms(prel_rec_ns),
         ms(csteps_scan_ns), ms(csteps_rec_ns),
         ms(card_decl_ns), ms(card_dirty_ns), ms(card_rec_ns), ms(card_plan_ns),
         ms(q_exec_ns), ms(q_book_ns),
         cnt(pr_batches), cnt(pr_ops), cnt(pr_async_fills), cnt(pr_tex_ov), cnt(pr_preludes), cnt(pr_allocs),
+    );
+    let [clean, dirty, observed, written] = crate::watch::ask_once_write_counts();
+    let [al_calls, al_groups_skipped, al_groups_scanned, al_pages_skipped] =
+        crate::watch::answer_lean_counts();
+    let costs = [
+        Stage::WatchReadLock, Stage::WatchCoverage, Stage::WatchCleanNotes,
+        Stage::WatchAnswerNotes, Stage::WatchAskingHold, Stage::WatchGuardLookup,
+    ].map(take_stage);
+    let us = |(n, ns): (u64, u64)| ns as f64 / n.max(1) as f64 / 1e3;
+    let hold_extra = crate::watch::ask_hold_ranges_suffix(frames);
+    if clean + dirty != 0 || al_calls != 0 || costs.iter().any(|&(n, _)| n != 0) || !hold_extra.is_empty() {
+        tracing::info!(
+            "write-watch per frame (VICTORY_WATCH_LEAN={}, VICTORY_ANSWER_LEAN={}): prepass {:.0} clean and {:.0} dirty coverage ranges, \
+             {:.0} of {:.0} 64K pages written; answer lean {:.0} calls ({:.0} groups skipped / {:.0} scanned, {:.0} clean notes omitted); \
+             sampled mean us: shared journal lock {:.2}, coverage lookup {:.2}, \
+             clean notes {:.2}, answer notes and allocation {:.2}, AskingHold acquisition {:.2}, view lookup {:.2}{hold_extra}",
+            u8::from(crate::watch::watch_lean()), u8::from(crate::watch::answer_lean()),
+            cnt(clean), cnt(dirty), cnt(written), cnt(observed),
+            cnt(al_calls), cnt(al_groups_skipped), cnt(al_groups_scanned), cnt(al_pages_skipped),
+            us(costs[0]), us(costs[1]), us(costs[2]), us(costs[3]), us(costs[4]), us(costs[5]),
+            hold_extra = hold_extra,
+        );
+    }
+    let (_, plan_fold_ns) = take_stage(Stage::SubmitPlanFold);
+    let (_, plan_asked_ns) = take_stage(Stage::SubmitPlanAsked);
+    let [plan_steps, plan_shadows, plan_spans] = take_plan_stats();
+    let (_, stale_prep_ns) = take_stage(Stage::SubmitStalePrep);
+    let (_, stale_setup_ns) = take_stage(Stage::SubmitStaleSetup);
+    let (_, stale_work_ns) = take_stage(Stage::SubmitStaleScanWork);
+    let (_, stale_collect_ns) = take_stage(Stage::SubmitStaleCollect);
+    let (_, front_setup_ns) = take_stage(Stage::SubmitFrontSetup);
+    let (_, front_ahead_ns) = take_stage(Stage::SubmitFrontAskAhead);
+    let (_, front_exec_ns) = take_stage(Stage::SubmitFrontExecute);
+    tracing::info!(
+        "submit plan/stale/front split per frame (VICTORY_PLAN_LEAN={}): \
+         refresh plan {:.2} ms (fold {:.2} [{:.0} steps, {:.0} copies], asked {:.2} [{:.0} spans]); \
+         stale scan {:.2} ms (prep/join {:.2}, setup {:.2}, scan work {:.2}, collect {:.2}); \
+         front plan {:.2} ms, front refresh {:.2} ms (setup {:.2}, ask_ahead {:.2}, execute {:.2})",
+        u8::from(crate::host::plan_lean()),
+        ms(planning_ns),
+        ms(plan_fold_ns), cnt(plan_steps), cnt(plan_shadows),
+        ms(plan_asked_ns), cnt(plan_spans),
+        ms(stale_ns),
+        ms(stale_prep_ns), ms(stale_setup_ns), ms(stale_work_ns), ms(stale_collect_ns),
+        ms(front_plan_ns),
+        ms(front_ns),
+        ms(front_setup_ns), ms(front_ahead_ns), ms(front_exec_ns),
     );
 }
 
@@ -1179,6 +1307,11 @@ mod tests {
             Stage::SubmitDeferredRefreshAdd,
             Stage::SubmitDeferredGpuWrite,
             Stage::SubmitDeferredTexSetup,
+            Stage::SubmitDeferredFillSetup,
+            Stage::SubmitDeferredFillLaunch,
+            Stage::SubmitDeferredCopySetup,
+            Stage::SubmitDeferredRunSetup,
+            Stage::SubmitDeferredFinalFlush,
             Stage::SubmitPreludePlan,
             Stage::SubmitPreludeRecord,
             Stage::SubmitCardDeclared,
@@ -1189,6 +1322,15 @@ mod tests {
             Stage::SubmitCardStepsRecord,
             Stage::SubmitQueueExecute,
             Stage::SubmitQueueBook,
+            Stage::SubmitPlanFold,
+            Stage::SubmitPlanAsked,
+            Stage::SubmitStalePrep,
+            Stage::SubmitStaleSetup,
+            Stage::SubmitStaleScanWork,
+            Stage::SubmitStaleCollect,
+            Stage::SubmitFrontSetup,
+            Stage::SubmitFrontAskAhead,
+            Stage::SubmitFrontExecute,
         ] {
             let _ = take_stage(stage);
             add(stage, 100);

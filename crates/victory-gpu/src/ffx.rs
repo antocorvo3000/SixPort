@@ -564,6 +564,7 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     // SAFETY: the SDK's call on an open host list with live textures.
     let r = unsafe { (api.dispatch)(context, (&raw const d).cast()) };
     if r == OK {
+        list.note_unknown_uav_write();
         UPSCALES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if framegen_on() {
             framegen_prepare(api, &d);
