@@ -1367,9 +1367,13 @@ fn opt_mesh_exchange_diff_matches_card_and_warp() {
         });
         assert!(opt_b < base_b, "guarded={guarded}: base_b={base_b}, opt_b={opt_b}");
         let ps = simple_copy_ps();
-        let img =
+        let Some(img) =
             draw_diff_card_and_warp(&[("base", &base), ("opt_exchange", &opt)], &ps, 1, !guarded)
-                .unwrap();
+        else {
+            // No device that draws mesh shaders (a machine without a card).
+            assert!(!super::valu_tests::card_required(), "no device drew the mesh programs");
+            continue;
+        };
         assert_eq!(img[0][0], if guarded { 174.0 } else { 220.0 });
     }
 }
