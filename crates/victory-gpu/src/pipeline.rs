@@ -76,7 +76,7 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) caches_radiance: bool,
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Result<Translated, String>>,
     #[cfg(windows)]
     legacy: OnceLock<Option<Translated>>,
 }
@@ -171,42 +171,44 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
-                let done = translate(&self.container, false);
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
-                }
+        self.translation().as_ref().ok()
+    }
+
+    fn translation(&self) -> &Result<Translated, String> {
+        self.translated.get_or_init(|| {
+            let done = translate(&self.container, false);
+            // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+            // translated (`.dxil`), by the hash crash reports name it with
+            if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let stem = format!("{}.{}", self.hash, self.stage);
+                let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                 if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                 }
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                done.ok()
-            })
-            .as_ref()
+            }
+            if let Ok(t) = &done {
+                KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            match &done {
+                Ok(t) => tracing::info!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    user_data = t.host.user_data.len(),
+                    samplers = t.host.samplers.len(),
+                    "shader translated"
+                ),
+                Err(e) => tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader does not translate; its pipelines' draws are dropped"
+                ),
+            }
+            done
+        })
     }
 
     pub(crate) fn translated_for_pipeline(&self, legacy: bool) -> Option<&Translated> {
@@ -696,7 +698,7 @@ pub(crate) fn page_test_pipeline(container: &[u8], legacy: bool) -> This {
     let shader = Arc::new(Shader::new("compute", container));
     let translated = translate(container, legacy).expect("translate test shader");
     assert_eq!(translated.host.paged, !legacy);
-    assert!(shader.translated.set(Some(translated)).is_ok());
+    assert!(shader.translated.set(Ok(translated)).is_ok());
     let mut result = std::ptr::null();
     assert_eq!(hand_out(vec![shader], None, &PIPELINE_IIDS[0], &mut result), crate::object::S_OK);
     assert!(make::now(&pipeline(result).host));
@@ -868,7 +870,7 @@ pub(crate) extern "system" fn create_stream(
     // SAFETY: the title passes a whole stream.
     let stream = unsafe { std::slice::from_raw_parts(desc.stream, desc.size) };
     #[allow(unused_variables)]
-    let (shaders, graphics) = read_stream(stream, copy);
+    let (shaders, graphics) = read_stream(stream, copy, true);
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -889,6 +891,7 @@ type Graphics = ();
 fn read_stream(
     stream: &[u8],
     shader: impl Fn(&'static str, &Bytecode) -> Option<Arc<Shader>>,
+    #[cfg_attr(not(windows), allow(unused_variables))] adapt_targets: bool,
 ) -> (Vec<Arc<Shader>>, Graphics) {
     let mut shaders = Vec::new();
     #[allow(unused_mut, clippy::let_unit_value)]
@@ -915,7 +918,7 @@ fn read_stream(
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
-            graphics.read(kind, stream.as_ptr().add(at))
+            graphics.read(kind, stream.as_ptr().add(at), adapt_targets)
         };
         at += size;
     }
@@ -1185,12 +1188,26 @@ impl Prebuild {
     /// # Safety
     /// The stream's pointers point at live shader code and input elements.
     pub unsafe fn graphics(stream: &[u8]) -> Prebuild {
+        // SAFETY: the caller keeps the referenced objects alive.
+        unsafe { Self::graphics_inner(stream, true) }
+    }
+
+    /// Reads the stream for a portable recipe without querying a GPU.
+    ///
+    /// # Safety
+    /// The stream's pointers point at live shader code and input elements.
+    pub unsafe fn recipe_graphics(stream: &[u8]) -> Prebuild {
+        // SAFETY: the caller keeps the referenced objects alive.
+        unsafe { Self::graphics_inner(stream, false) }
+    }
+
+    unsafe fn graphics_inner(stream: &[u8], adapt_targets: bool) -> Prebuild {
         // Shaders of their own: a pre-build must not keep every container.
         let own = |stage, code: &Bytecode| {
             // SAFETY: the caller's pointers.
             code_of(code).map(|b| Arc::new(Shader::new(stage, unsafe { &*b })))
         };
-        let (shaders, graphics) = read_stream(stream, own);
+        let (shaders, graphics) = read_stream(stream, own, adapt_targets);
         Prebuild { shaders, graphics: Some(Box::new(graphics)) }
     }
 
@@ -1229,10 +1246,14 @@ impl Prebuild {
         });
         match made {
             Some(_) => Ok(()),
-            None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
-                Some(s) => format!("{} shader does not translate", s.stage),
-                None => "the host refuses it".into(),
-            }),
+            None => Err(self
+                .shaders
+                .iter()
+                .find_map(|s| {
+                    let error = s.translation().as_ref().err()?;
+                    Some(format!("{} shader does not translate: {error}", s.stage))
+                })
+                .unwrap_or_else(|| "the host refuses it".into())),
         }
     }
 }

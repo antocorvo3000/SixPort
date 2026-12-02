@@ -1672,6 +1672,7 @@ fn record(handle: u64, view: View) {
     if let Some(words) = descriptor {
         // SAFETY: a view slot is 32 bytes; the record takes the first 12.
         unsafe { ((handle + 16) as *mut [u32; 4]).write_unaligned(words) };
+        crate::pages::note_buffer_format(words[3]);
     }
     #[cfg(windows)]
     mirror(handle);

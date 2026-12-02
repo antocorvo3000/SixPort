@@ -77,6 +77,8 @@
 Thumbs.db
 .DS_Store
 
-# The launcher's background picture stays on the player's PC.
+# The launcher's background picture and logo stay on the player's PC.
 scripts/background.*
+scripts/logo.png
+scripts/logo.ico
 scripts/launcher.json

@@ -131,7 +131,12 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     record(&mut book, key, shaders, graphics)
 }
 
-fn record(book: &mut Book, key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> bool {
+fn record(
+    book: &mut Book,
+    key: &str,
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+) -> bool {
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key
@@ -298,7 +303,7 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut([u8; 32], u64, u32)) -> io::Result
 
 /// Calls `f` with each complete container's BLAKE3 hash and DXBC bytes from
 /// `known-shaders.bin` in `dir`.
-pub(super) fn read_shaders(dir: &Path, mut f: impl FnMut([u8; 32], Vec<u8>)) -> io::Result<()> {
+pub fn read_shaders(dir: &Path, mut f: impl FnMut([u8; 32], Vec<u8>)) -> io::Result<()> {
     visit_shaders(dir, |file, hash, _, size| {
         let mut bytes = vec![0u8; size as usize];
         match file.read_exact(&mut bytes) {
@@ -311,6 +316,222 @@ pub(super) fn read_shaders(dir: &Path, mut f: impl FnMut([u8; 32], Vec<u8>)) -> 
         }
     })?;
     Ok(())
+}
+
+/// One shader's stage and full container hash, without any shader code.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ShaderRef {
+    pub stage: u8,
+    pub hash: [u8; 32],
+}
+
+/// Numeric graphics state in book order, including the two float bit patterns.
+pub type StateWords = [u32; 123];
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct State {
+    pub words: StateWords,
+    layout: Vec<u8>,
+    wide: bool,
+}
+
+impl State {
+    fn from_book(bytes: &[u8], wide: bool) -> Option<Self> {
+        let (&bounds, bytes) = bytes.split_first()?;
+        let mut words = [0; 123];
+        words[0] = u32::from(bounds);
+        let (fields, layout) = bytes.split_at_checked(122 * 4)?;
+        for (word, raw) in words[1..].iter_mut().zip(fields.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*raw);
+        }
+        Some(Self {
+            words,
+            layout: layout.to_vec(),
+            wide,
+        })
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(self.words[0] as u8);
+        for word in &self.words[1..] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(&self.layout);
+    }
+
+    /// Input layout equality, including semantic names and input slots.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        self.layout == other.layout && self.wide == other.wide
+    }
+
+    /// Apply the active adapter's D3D12 render-target stand-ins. Only warm
+    /// calls this. The portable registry keeps adapter-independent formats.
+    pub fn adapt_targets(&mut self) {
+        for format in &mut self.words[112..120] {
+            *format = crate::resource::target_format(*format);
+        }
+    }
+}
+
+/// An entry for inspection and generation without opening the D3D12 device.
+pub struct Entry {
+    pub key: [u8; 16],
+    pub shaders: Vec<ShaderRef>,
+    pub state: Option<State>,
+}
+
+pub fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
+    fn entry(bytes: &[u8]) -> Option<Entry> {
+        let (key, rest) = bytes.split_first_chunk::<16>()?;
+        let (&count, mut rest) = rest.split_first()?;
+        let mut shaders = Vec::new();
+        for _ in 0..count {
+            let (shader, next) = rest.split_first_chunk::<33>()?;
+            rest = next;
+            STAGES.get(usize::from(shader[0]))?;
+            shaders.push(ShaderRef {
+                stage: shader[0],
+                hash: shader[1..].try_into().ok()?,
+            });
+        }
+        let (&kind, rest) = rest.split_first()?;
+        let state = match kind {
+            0 if rest.is_empty() => None,
+            1 | 2 => Some(State::from_book(rest, kind == 2)?),
+            _ => return None,
+        };
+        Some(Entry {
+            key: *key,
+            shaders,
+            state,
+        })
+    }
+    let mut entries = Vec::new();
+    let mut bad = None;
+    walk_pipelines(dir, |n, bytes| match entry(bytes) {
+        Some(value) => entries.push(value),
+        None => {
+            bad.get_or_insert(n);
+        }
+    })?;
+    if let Some(n) = bad {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid pipeline entry {n}"),
+        ));
+    }
+    Ok(entries)
+}
+
+impl Prebuild {
+    pub fn book_entry(&self) -> Entry {
+        let shaders = self
+            .shaders
+            .iter()
+            .map(|s| ShaderRef {
+                stage: STAGES
+                    .iter()
+                    .position(|&stage| stage == s.stage)
+                    .expect("known stage") as u8,
+                hash: *blake3::hash(&s.container).as_bytes(),
+            })
+            .collect();
+        let state = self.graphics.as_ref().map(|g| {
+            let wide = g.inputs.len() > u8::MAX.into()
+                || g.names.iter().any(|n| n.as_bytes().len() > u8::MAX.into());
+            let mut raw = Vec::new();
+            g.put(&mut raw, wide);
+            State::from_book(&raw, wide).expect("encoded graphics state")
+        });
+        Entry {
+            key: key_bytes(&self.key()),
+            shaders,
+            state,
+        }
+    }
+}
+
+fn key_bytes(key: &str) -> [u8; 16] {
+    std::array::from_fn(|i| u8::from_str_radix(&key[i * 2..i * 2 + 2], 16).expect("hex key"))
+}
+
+/// Builds the entry using the same key as runtime pipeline creation.
+pub fn encode_entry(
+    shaders: &[ShaderRef],
+    state: Option<&State>,
+) -> io::Result<([u8; 16], Vec<u8>)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid generated pipeline");
+    let hashes = shaders
+        .iter()
+        .map(|s| {
+            Some((
+                *STAGES.get(usize::from(s.stage))?,
+                blake3::Hash::from(s.hash).to_hex(),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    let mut bytes = vec![0; 16];
+    bytes.push(u8::try_from(shaders.len()).map_err(|_| invalid())?);
+    for shader in shaders {
+        bytes.push(shader.stage);
+        bytes.extend(shader.hash);
+    }
+    let graphics = if let Some(state) = state {
+        bytes.push(if state.wide { 2 } else { 1 });
+        let at = bytes.len();
+        state.put(&mut bytes);
+        Some(GraphicsState::get(&bytes[at..], state.wide).ok_or_else(invalid)?)
+    } else {
+        bytes.push(0);
+        None
+    };
+    let key = super::make::key_from_hashes(
+        hashes
+            .iter()
+            .map(|(stage, hex)| (*stage, &hex.as_str()[..16])),
+        graphics.as_ref(),
+    );
+    let key = key_bytes(&key);
+    bytes[..16].copy_from_slice(&key);
+    Ok((key, bytes))
+}
+
+/// Writes a fresh book in a separate directory. A failed write is left for
+/// the caller to discard. Existing book files cannot be overwritten.
+pub struct BookWriter {
+    shaders: io::BufWriter<std::fs::File>,
+    pipelines: io::BufWriter<std::fs::File>,
+}
+
+impl BookWriter {
+    pub fn create(dir: &Path) -> io::Result<Self> {
+        victory_core::ensure_outside_repo(dir).map_err(io::Error::other)?;
+        std::fs::create_dir(dir)?;
+        Ok(Self {
+            shaders: io::BufWriter::new(std::fs::File::create_new(dir.join(SHADERS))?),
+            pipelines: io::BufWriter::new(std::fs::File::create_new(dir.join(PIPELINES))?),
+        })
+    }
+
+    pub fn shader(&mut self, shader: ShaderRef, bytes: &[u8]) -> io::Result<()> {
+        self.shaders.write_all(&[shader.stage])?;
+        self.shaders.write_all(&shader.hash)?;
+        self.shaders
+            .write_all(&(bytes.len() as u32).to_le_bytes())?;
+        self.shaders.write_all(bytes)
+    }
+
+    pub fn pipeline(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.pipelines
+            .write_all(&(bytes.len() as u32).to_le_bytes())?;
+        self.pipelines.write_all(bytes)
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.shaders.flush()?;
+        self.pipelines.flush()
+    }
 }
 
 /// Calls `f` with each complete pipeline's index and entry.
@@ -482,9 +703,15 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
 /// Reads the requested entries from the book. A missing index stays absent
 /// so the worker can report it before sending a pipeline to the driver.
 pub struct Reader {
-    places: HashMap<[u8; 32], (u64, u32)>,
-    shaders: std::fs::File,
+    places: HashMap<[u8; 32], ShaderAt>,
+    shaders: Mutex<std::fs::File>,
     entries: HashMap<usize, Vec<u8>>,
+}
+
+struct ShaderAt {
+    offset: u64,
+    len: u32,
+    stages: [OnceLock<Option<Arc<Shader>>>; STAGES.len()],
 }
 
 impl Reader {
@@ -492,7 +719,14 @@ impl Reader {
         let shaders = std::fs::File::open(dir.join(SHADERS))?;
         let mut places = HashMap::new();
         walk_shaders(dir, |hash, at, len| {
-            places.insert(hash, (at, len));
+            places.insert(
+                hash,
+                ShaderAt {
+                    offset: at,
+                    len,
+                    stages: Default::default(),
+                },
+            );
         })?;
         let wanted: HashSet<_> = which.iter().copied().collect();
         let mut entries = HashMap::new();
@@ -503,35 +737,46 @@ impl Reader {
         })?;
         Ok(Self {
             places,
-            shaders,
+            shaders: Mutex::new(shaders),
             entries,
         })
     }
 
-    pub fn pipeline(&mut self, index: usize) -> Option<Prebuild> {
+    pub fn pipeline(&self, index: usize) -> Option<Prebuild> {
         let entry = self.entries.get(&index)?;
-        let pipeline = parse(entry, |hash| {
-            let &(at, len) = self.places.get(hash)?;
-            let mut bytes = vec![0; len as usize];
-            self.shaders.seek(SeekFrom::Start(at)).ok()?;
-            self.shaders.read_exact(&mut bytes).ok()?;
-            (blake3::hash(&bytes).as_bytes() == hash).then_some(bytes)
-        })?;
+        let pipeline = parse(entry, |stage, hash| self.shader(stage, hash))?;
         (pipeline.key() == entry_key(entry)).then_some(pipeline)
+    }
+
+    fn shader(&self, stage: usize, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+        let place = self.places.get(hash)?;
+        let name = *STAGES.get(stage)?;
+        // Records with the same shader share its lazy translations as
+        // well as its source bytes for the lifetime of this batch.
+        place.stages[stage]
+            .get_or_init(|| {
+                let mut bytes = vec![0; place.len as usize];
+                {
+                    let mut shaders = self.shaders.lock().unwrap_or_else(|e| e.into_inner());
+                    shaders.seek(SeekFrom::Start(place.offset)).ok()?;
+                    shaders.read_exact(&mut bytes).ok()?;
+                }
+                (blake3::hash(&bytes).as_bytes() == hash).then(|| Arc::new(Shader::new(name, &bytes)))
+            })
+            .clone()
     }
 }
 
-fn parse(entry: &[u8], mut read: impl FnMut(&[u8; 32]) -> Option<Vec<u8>>) -> Option<Prebuild> {
+fn parse(
+    entry: &[u8],
+    mut shader: impl FnMut(usize, &[u8; 32]) -> Option<Arc<Shader>>,
+) -> Option<Prebuild> {
     let (&count, mut rest) = entry.get(16..)?.split_first()?;
     let mut shaders = Vec::new();
     for _ in 0..count {
         let (head, after) = rest.split_first_chunk::<33>()?;
         rest = after;
-        let stage = *STAGES.get(usize::from(head[0]))?;
-        shaders.push(Arc::new(Shader::new(
-            stage,
-            &read(head[1..].try_into().ok()?)?,
-        )));
+        shaders.push(shader(usize::from(head[0]), head[1..].try_into().ok()?)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let graphics = match graphics {
@@ -750,10 +995,14 @@ mod tests {
         flush_book(&recorder.book);
         assert_eq!(keys(dir).unwrap(), [compute.clone(), graphics.clone()]);
         assert_eq!(std::fs::metadata(dir.join(SHADERS)).unwrap().len(), 40);
-        let mut reader = Reader::open(dir, &[1, 0]).unwrap();
-        assert_eq!(reader.pipeline(0).unwrap().key(), compute);
+        let reader = Reader::open(dir, &[1, 0]).unwrap();
+        let compute_replay = reader.pipeline(0).unwrap();
+        assert_eq!(compute_replay.key(), compute);
+        let repeated = reader.pipeline(0).unwrap();
+        assert!(Arc::ptr_eq(&compute_replay.shaders[0], &repeated.shaders[0]));
         let replay = reader.pipeline(1).unwrap();
         assert_eq!(replay.key(), graphics);
+        assert!(!Arc::ptr_eq(&compute_replay.shaders[0], &replay.shaders[0]));
         assert_eq!(replay.graphics.unwrap().sample_mask, 42);
         assert!(reader.pipeline(2).is_none());
     }
@@ -850,6 +1099,35 @@ mod tests {
             GraphicsState::get(&bytes, true).unwrap().describe(),
             g.describe()
         );
+    }
+
+    #[test]
+    fn generated_keys_match_the_warm_reader() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("generated");
+        let container = b"synthetic shader input";
+        let reference = ShaderRef {
+            stage: 0,
+            hash: *blake3::hash(container).as_bytes(),
+        };
+        let original = Prebuild {
+            shaders: vec![Arc::new(Shader::new("vertex", container))],
+            graphics: Some(Box::default()),
+        };
+        let mut entry = original.book_entry();
+        let state = entry.state.as_mut().unwrap();
+        let (key, _) = encode_entry(&entry.shaders, Some(state)).unwrap();
+        assert_eq!(key, entry.key);
+        state.words[89] = (-3i32) as u32;
+        let (modified_key, encoded) = encode_entry(&entry.shaders, Some(state)).unwrap();
+        assert_ne!(modified_key, entry.key);
+        let mut writer = BookWriter::create(&dir).unwrap();
+        writer.shader(reference, container).unwrap();
+        writer.pipeline(&encoded).unwrap();
+        writer.finish().unwrap();
+        assert!(Reader::open(&dir, &[0]).unwrap().pipeline(0).is_some());
+        assert_eq!(read_entries(&dir).unwrap()[0].key, modified_key);
+        assert!(BookWriter::create(&dir).is_err());
     }
 
     #[test]

@@ -528,6 +528,7 @@ mod tests {
         mubuf_atomic64: BTreeMap<String, usize>,
         mubuf_other: BTreeMap<String, usize>,
         mtbuf: BTreeMap<String, usize>,
+        mtbuf_formats: BTreeMap<u8, usize>,
         smem_s_load: BTreeMap<String, usize>,
         smem_s_buffer_load: BTreeMap<String, usize>,
         smem_other: BTreeMap<String, usize>,
@@ -709,6 +710,9 @@ mod tests {
                         Encoding::Mtbuf => {
                             ps.tbuffer += 1;
                             bump(&mut c.mtbuf, label_op);
+                            if let gfx10::Fields::Buffer { format: Some(format), .. } = inst.fields(n.wave64) {
+                                *c.mtbuf_formats.entry(format).or_default() += 1;
+                            }
                         }
                         Encoding::Smem => match name {
                             Some(op) if op.starts_with("s_load_") => {
@@ -794,6 +798,7 @@ mod tests {
         print_histogram("  buffer_load (MUBUF)", &c.mubuf_load);
         print_histogram("  buffer_store (MUBUF)", &c.mubuf_store);
         print_histogram("  tbuffer (MTBUF typed)", &c.mtbuf);
+        println!("  MTBUF format codes: {:?}", c.mtbuf_formats);
         print_histogram("  buffer_atomic 32-bit (MUBUF)", &c.mubuf_atomic32);
         print_histogram("  buffer_atomic 64-bit (MUBUF *_x2)", &c.mubuf_atomic64);
         if !c.mubuf_other.is_empty() {

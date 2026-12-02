@@ -17,6 +17,8 @@ mod pages;
 mod pages_scalar;
 #[path = "paged_buffer.rs"]
 mod paged_buffer;
+#[path = "pages_flat.rs"]
+mod pages_flat;
 #[cfg(all(test, windows))]
 #[path = "pages_tests.rs"]
 mod pages_tests;
@@ -43,6 +45,7 @@ pub(super) mod intersect;
 mod guest_address;
 pub(super) use guest_address::with_picked_addresses;
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(super) use pages_scalar::UNPAGED;
 
 pub(super) const DESCRIPTOR_DATA: &str = "a descriptor read only as data";
@@ -6957,7 +6960,11 @@ impl<'a> Lower<'a> {
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.with_census_category(Category::Lds, |l| l.ds(inst, b, i)),
             Fields::Flat { .. } if super::shader_pages() => {
-                return Err(unsupported(offset, "a flat access in a paged shader"));
+                if self.paged_flat(inst, (b, i)).map_err(|why| unsupported(offset, why))? {
+                    Ok(())
+                } else {
+                    self.flat(inst, b, i)
+                }
             }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),

@@ -16,7 +16,9 @@
 //! from several threads ("The pipeline library is thread-safe to use, and
 //! will internally synchronize as necessary", `CreatePipelineLibrary`,
 //! Thread Safety), with one exception kept here: two loads of the same
-//! pipeline are made one after the other ([`same_name`]). Under one lock of
+//! pipeline are made one after the other ([`same_name`]). Warm holds that
+//! lock through creation and store as well so aliases of one host pipeline
+//! all get a library hit after the first store. Under one lock of
 //! ours for every call, the eight workers made pipelines one at a time:
 //! 87 to 96 of 110 looks at each worker found it waiting for that lock
 //! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
@@ -423,9 +425,9 @@ unsafe impl Send for Library {}
 unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
-/// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
+/// wait for each other (such a load may change that pipeline's entry).
+/// Warm also uses it to keep a second compiler from trying to store the
+/// same name before the first one finishes. Names share 64 locks.
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
@@ -631,12 +633,14 @@ pub(crate) fn pipeline(
         return create();
     };
     let began = std::time::Instant::now();
+    let name_lock = same_name(name);
     let loaded = {
         let _all = one_call();
-        let _one = same_name(name);
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    let warming = WARMING.load(Ordering::Relaxed);
+    let _warm_name = warming.then_some(name_lock);
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
@@ -658,7 +662,7 @@ pub(crate) fn pipeline(
         });
         return Err(refused);
     }
-    // Compiled outside any lock: compiles take up to seconds.
+    // Independent pipelines can compile together.
     let pso = {
         let _call = call("make", name);
         create()?
@@ -672,7 +676,7 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    if !WARMING.load(Ordering::Relaxed) && stores_later() {
+    if !warming && stores_later() {
         drop(_all);
         defer_store(library, wide, pso.clone());
         return Ok(pso);
@@ -684,7 +688,7 @@ pub(crate) fn pipeline(
     let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
     if stored.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
-    } else if WARMING.load(Ordering::Relaxed) {
+    } else if warming {
         stored?;
     }
     Ok(pso)

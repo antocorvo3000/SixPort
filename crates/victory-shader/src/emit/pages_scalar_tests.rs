@@ -89,7 +89,8 @@ fn build(
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
     let st = structure::structure(&p).map_err(|e| e.to_string())?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).map_err(|e| e.to_string())?;
+    let res = with_shader_pages(paged, || resource::track(&p, &native.layout, native.stage, Some(&st)))
+        .map_err(|e| e.to_string())?;
     let io = io::raise(&p, &native).map_err(|e| e.to_string())?;
     let lowered = with_shader_pages(paged, || {
         lower::lower(&lower::Parts {
@@ -261,6 +262,127 @@ fn paged_output(pages: &Pages, out: &[Vec<u32>], at: u64, n: usize) -> Vec<u32> 
     assert!(out[0].iter().all(|&w| w == 0), "a paged store reached the host view");
     let sections: Vec<&Vec<u32>> = out[1..].iter().collect();
     pages.read(&sections, at, n)
+}
+
+#[test]
+fn warp_global_loads_match_legacy_across_scattered_pages() {
+    let mut setup = vec![s_mov(4, 2), s_mov(5, 128)];
+    setup.extend(smem(S_LOAD_X4, 8, 4, NONE, 0));
+    setup.push(WAIT_SCALAR);
+    let mut body = vec![
+        v_mov_s(0, 132), // v0 = 4
+        0xDC3B_8FFC, 0x0400_0000, // global_load_dwordx4 v[4:7], v0, s[0:1], offset:-4
+        v_mov_s(1, 0), v_mov_s(2, 1), // v[1:2] = s[0:1]
+        0xDC28_8002, 0x087D_0001, // global_load_ushort v8, v[1:2], off, offset:2
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+    ];
+    for k in 0..5 {
+        body.extend(store(4 + k, 8, u32::from(k) * 4));
+    }
+    body.push(S_ENDPGM);
+    let words = [setup.as_slice(), body.as_slice()].concat();
+    let layout = vec![param(RootType::Descriptor, 0, 0), param(RootType::Table, 2, 1)];
+    let usage = vec![
+        used(ResourceType::Srv, RootType::Descriptor, 0, 0),
+        used(ResourceType::Uav, RootType::Table, 2, 1),
+    ];
+    let input = [0xABCD_0123, 0xFEED_CAFE, 0x1234_5678, 0x8877_6655];
+    let legacy = build(&words, layout.clone(), usage.clone(), false).unwrap();
+    let views = [View::Cbv(&[0; 64]), View::RawUav(8)];
+    let before = run(
+        &legacy,
+        user_data(&legacy, 0, |_, _| 0),
+        vec![(1, Root::View { srv: true, data: input.to_vec() })],
+        &views,
+    ).expect("legacy WARP");
+    assert_eq!(before[0][..5], [input[0], input[1], input[2], input[3], 0xABCD]);
+
+    let (heap, addr, output) = (0x4_1000_u64 << 16, 0x4_FFFF_FFFC, 0x5_1234_0000);
+    let mut pages = Pages::new(&[2, 2]);
+    for (a, section, page) in [(heap, 0, 0), (addr, 1, 1), (addr + 4, 0, 1), (output, 1, 0)] {
+        pages.map(a, section, page);
+    }
+    pages.write(heap + 32 + 16, &raw_descriptor(output, 32));
+    pages.write(addr, &input);
+    let views_paged: Vec<_> = views.into_iter().chain(pages.views()).collect();
+    let title_words = |kind, _| match kind {
+        USER_HEAP_ADDRESS => heap as u32,
+        x if x == USER_HEAP_ADDRESS + 1 => (heap >> 32) as u32,
+        USER_ROOT_ADDRESS => addr as u32,
+        x if x == USER_ROOT_ADDRESS + 1 => (addr >> 32) as u32,
+        _ => 0,
+    };
+    let eval = |w: &[u32]| {
+        let shader = build(w, layout.clone(), usage.clone(), true).unwrap();
+        assert!(shader.root_srvs.is_empty());
+        run(&shader, user_data(&shader, 0, title_words), vec![(1, Root::Constants(vec![2]))], &views_paged)
+            .expect("paged WARP")
+    };
+    let after = eval(&words);
+    assert_eq!(paged_output(&pages, &after, output, 5), before[0][..5]);
+
+    // FLAT has the same address for a proven root view. Compare its loads
+    // and dword stores with the ordinary global loads and buffer stores.
+    body[5] = 0xDC28_0002; // flat_load_ushort v8, v[1:2], offset:2
+    let flat = [setup.as_slice(), body.as_slice()].concat();
+    let after = eval(&flat);
+    assert_eq!(paged_output(&pages, &after, output, 5), before[0][..5]);
+    let mut with_store = flat;
+    with_store.pop();
+    with_store.extend([0xDC74_0000, 0x007D_0501, S_ENDPGM]); // flat_store_dwordx2 v[1:2], v[5:6]
+    let after = eval(&with_store);
+    let sections = after[1..].iter().collect::<Vec<_>>();
+    assert_eq!(pages.read(&sections, addr, 4), [input[1], input[2], input[2], input[3]]);
+}
+
+#[test]
+fn warp_global_buffer_descriptor_fetch_matches_legacy() {
+    let mut words = vec![
+        s_mov(4, 0), s_mov(5, 128),
+        v_mov_s(1, 128),
+        0xDC38_8000, 0x0404_0001, // global_load_dwordx4 v[4:7], v1, s[4:5]
+        0xBF8C_0F70,
+        0xBE94_037E, // s20 = exec_lo
+        0x7E18_0504, 0x7E1A_0505, 0x7E1C_0506, 0x7E1E_0507, // v_readfirstlane into s[12:15]
+        0xD4E2_0015, 0x0002_080C, // v_cmp_eq_u64 s21, s[12:13], v[4:5]
+        0xD4E2_0016, 0x0002_0C0E, // v_cmp_eq_u64 s22, s[14:15], v[6:7]
+        0x8715_1615, 0xBE95_3C15, // intersect comparisons and restrict exec_lo
+        0xE030_0000, 0x8003_0C00, // buffer_load_dword v12, off, s[12:15], 0
+        0xBF8C_3F70, 0x897E_157E, 0xBF89_FFF1, // wait and loop on remaining lanes
+        0xBEFE_0314, // exec_lo = s20
+        s_mov(6, 1), s_mov(7, 128),
+    ];
+    words.extend(smem(S_LOAD_X4, 16, 6, NONE, 0));
+    words.push(0xBF8C_0070);
+    words.extend(store(12, 16, 0));
+    words.push(S_ENDPGM);
+    let layout = vec![param(RootType::Table, 0, 0), param(RootType::Table, 1, 1)];
+    let usage = vec![
+        used(ResourceType::Srv, RootType::Table, 0, 0),
+        used(ResourceType::Uav, RootType::Table, 1, 1),
+    ];
+    let input = [0xCAFE_BABE];
+    let legacy = build(&words, layout.clone(), usage.clone(), false).unwrap();
+    let views = [View::Buffer { data: &input, stride: Stride::Raw }, View::RawUav(1)];
+    let before = run(&legacy, user_data(&legacy, 0, |_, _| 0), vec![], &views).expect("legacy WARP");
+    assert_eq!(before[0], input);
+    let paged = build(&words, layout, usage, true).unwrap();
+    let (heap, addr, output) = (0x4_1000_u64 << 16, 0x4_FFFF_FFFC, 0x5_1234_0000);
+    let mut pages = Pages::new(&[2, 1]);
+    for (a, section, page) in [(heap, 0, 0), (addr, 1, 0), (output, 0, 1)] {
+        pages.map(a, section, page);
+    }
+    pages.write(heap + 16, &raw_descriptor(addr, 4));
+    pages.write(heap + 48, &raw_descriptor(output, 4));
+    pages.write(addr, &input);
+    let views_paged: Vec<_> = views.into_iter().chain(pages.views()).collect();
+    let ud = user_data(&paged, 0, |code, _| match code {
+        USER_HEAP_ADDRESS => heap as u32,
+        x if x == USER_HEAP_ADDRESS + 1 => (heap >> 32) as u32,
+        _ => 0,
+    });
+    let after = run(&paged, ud, vec![(1, Root::Constants(vec![2]))], &views_paged).expect("paged WARP");
+    assert_eq!(paged_output(&pages, &after, output, 1), before[0]);
 }
 
 /// Constants through a buffer descriptor loaded from a table: whole
@@ -576,7 +698,7 @@ fn a_load_past_a_buffer_descriptor_refuses_page_tables() {
     }];
     let paged = build(&w, layout, usage, true);
     assert!(
-        paged.as_ref().is_err_and(|e| e.contains(super::lower::UNPAGED)),
+        paged.as_ref().is_err_and(|e| e.contains("outside the buffer words")),
         "{:?}",
         paged.map(|_| ())
     );

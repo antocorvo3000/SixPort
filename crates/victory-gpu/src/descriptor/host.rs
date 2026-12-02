@@ -5498,51 +5498,9 @@ pub(crate) fn buffer_descriptor(view: &View) -> Option<[u32; 4]> {
 /// translator's `buffer_format` reads them) of host format `format`, if the
 /// console has it.
 fn gfx10_buffer_format(format: u32) -> Option<u32> {
-    Some(match format {
-        2 => 77,  // R32G32B32A32_FLOAT
-        3 => 75,  // R32G32B32A32_UINT
-        4 => 76,  // R32G32B32A32_SINT
-        6 => 74,  // R32G32B32_FLOAT
-        7 => 72,  // R32G32B32_UINT
-        8 => 73,  // R32G32B32_SINT
-        10 => 71, // R16G16B16A16_FLOAT
-        11 => 65, // R16G16B16A16_UNORM
-        12 => 69, // R16G16B16A16_UINT
-        13 => 66, // R16G16B16A16_SNORM
-        14 => 70, // R16G16B16A16_SINT
-        16 => 64, // R32G32_FLOAT
-        17 => 62, // R32G32_UINT
-        18 => 63, // R32G32_SINT
-        24 => 50, // R10G10B10A2_UNORM
-        25 => 54, // R10G10B10A2_UINT
-        26 => 36, // R11G11B10_FLOAT
-        28 => 56, // R8G8B8A8_UNORM
-        30 => 60, // R8G8B8A8_UINT
-        31 => 57, // R8G8B8A8_SNORM
-        32 => 61, // R8G8B8A8_SINT
-        34 => 29, // R16G16_FLOAT
-        35 => 23, // R16G16_UNORM
-        36 => 27, // R16G16_UINT
-        37 => 24, // R16G16_SNORM
-        38 => 28, // R16G16_SINT
-        41 => 22, // R32_FLOAT
-        42 => 20, // R32_UINT
-        43 => 21, // R32_SINT
-        49 => 14, // R8G8_UNORM
-        50 => 18, // R8G8_UINT
-        51 => 15, // R8G8_SNORM
-        52 => 19, // R8G8_SINT
-        54 => 13, // R16_FLOAT
-        56 => 7,  // R16_UNORM
-        57 => 11, // R16_UINT
-        58 => 8,  // R16_SNORM
-        59 => 12, // R16_SINT
-        61 => 1,  // R8_UNORM
-        62 => 5,  // R8_UINT
-        63 => 2,  // R8_SNORM
-        64 => 6,  // R8_SINT
-        _ => return None,
-    })
+    use victory_shader::native::DXGI_TO_GFX10_BUFFER_FORMAT as FORMATS;
+    let at = FORMATS.binary_search_by_key(&format, |&(dxgi, _)| dxgi).ok()?;
+    Some(u32::from(FORMATS[at].1))
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot

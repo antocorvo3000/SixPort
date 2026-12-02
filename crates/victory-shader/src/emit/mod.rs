@@ -507,7 +507,10 @@ pub fn versioned_translation_fingerprint() -> Vec<u8> {
         | (u32::from(shader_pages_enabled()) << 15)
         | (u32::from(shader_pages_enabled() && shader_pages_atomic64()) << 16)
         // Paged table reads use a separate word for the title's table offset.
-        | (u32::from(shader_pages_enabled()) << 17);
+        | (u32::from(shader_pages_enabled()) << 17)
+        // Paged translations now cover more memory instructions. Refresh
+        // stored legacy fallbacks without changing the nonpaged key.
+        | (u32::from(shader_pages_enabled()) << 18);
     build_versioned_fingerprint(
         crate::TRANSLATOR_VERSION,
         env!("VICTORY_SHADER_SWITCHES"),

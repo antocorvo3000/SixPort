@@ -37,6 +37,10 @@ pub mod signal_wait;
 mod heap_worker;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod offline;
+#[cfg(windows)]
+pub use offline::{MemoryGate, pipeline_threads, warm_threads};
 mod copyback;
 #[cfg(windows)]
 mod indirect;
@@ -96,7 +100,7 @@ mod texture;
 #[cfg(windows)]
 mod texture_store;
 #[cfg(windows)]
-pub use texture_store::{WarmStats, use_texture_store, warm_textures};
+pub use texture_store::{WarmStats, use_texture_store, warm_textures, warm_textures_with};
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

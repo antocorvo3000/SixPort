@@ -46,10 +46,17 @@ unsafe impl Sync for Pending {}
 
 /// What identifies a title pipeline across runs (and the pre-build).
 pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    key_from_hashes(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics)
+}
+
+pub(super) fn key_from_hashes<'a>(
+    shaders: impl IntoIterator<Item = (&'static str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> String {
     let mut key = blake3::Hasher::new();
-    for s in shaders {
-        key.update(s.stage.as_bytes());
-        key.update(s.hash.as_bytes());
+    for (stage, hash) in shaders {
+        key.update(stage.as_bytes());
+        key.update(hash.as_bytes());
     }
     key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
@@ -114,7 +121,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             let failed: Vec<String> = p
                 .shaders
                 .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
+                .filter(|s| matches!(s.translated.get(), Some(Err(_))))
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {

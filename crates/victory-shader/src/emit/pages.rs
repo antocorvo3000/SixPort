@@ -6,6 +6,14 @@ impl Lower<'_> {
     /// Looks up a page and retains the most recent directory entry in this
     /// program block. Lanes that skip the lookup retain their previous entry.
     fn page_lookup(&mut self, page: V, guard: Option<V>, wave: bool) -> V {
+        // Every lane looks up its own page: the AMD shader compiler
+        // (amdxc64 32.0.21045) crashes on the one-lane lookup broadcast to
+        // the wave, in every stage. `VICTORY_PAGES_ELECT=1` brings it back
+        // (not in pixel programs: telling helper lanes apart needs
+        // `IsHelperLane`).
+        let wave = wave
+            && !self.s.pixel
+            && std::env::var_os("VICTORY_PAGES_ELECT").is_some_and(|v| v == "1");
         self.s.flags |= flags::INT64;
         let zero = self.s.m.i32(0);
         let invalid = self.s.m.i32(u32::MAX);
@@ -34,20 +42,6 @@ impl Lower<'_> {
                 110,
                 &[],
             );
-            let shares = if self.s.pixel {
-                let helper = self.s.op(
-                    self.cur,
-                    "isHelperLane.i1",
-                    Attr::ReadOnly,
-                    self.s.t.i1,
-                    221,
-                    &[],
-                );
-                let off = self.s.m.bool(false);
-                self.s.m.select(self.cur, helper, off, shares)
-            } else {
-                shares
-            };
             let on = self.s.m.bool(true);
             let own = self.s.m.select(self.cur, shares, first, on);
             let elected = self.begin_guarded(Some(own));
@@ -257,7 +251,6 @@ impl Lower<'_> {
     }
 
     /// Stores dwords to an aligned i64 title byte address.
-    #[cfg(test)]
     pub(super) fn page_store_dwords(&mut self, addr: V, values: &[V], guard: Option<V>) {
         let words: Vec<_> = (0..values.len())
             .map(|k| (self.page_add(addr, k as i64 * 4), guard))

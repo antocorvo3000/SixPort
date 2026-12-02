@@ -14,6 +14,8 @@
 //! all three states of 21,036; one-byte changes of the named descriptions
 //! and a blend enumeration named states of 17 and 32 more records, none
 //! drawn with in the runs measured, and were left out.)
+//! [Named::recover] also tries descriptions reconstructed from the pipeline
+//! book, one-byte changes, and enumerations of inactive blend targets.
 //!
 //! Compact layouts (D3D12 enum values throughout):
 //!
@@ -93,6 +95,90 @@ impl Named {
         named
     }
 
+    /// Recover additional state names using compact candidates reconstructed
+    /// from recorded D3D12 states. Only an exact pack hash counts.
+    pub fn recover(
+        &mut self,
+        pack: &Pack,
+        depth: &HashSet<[u8; DEPTH]>,
+        raster: &HashSet<[u8; RASTER]>,
+        blend: &HashSet<[u8; BLEND]>,
+    ) {
+        let mut want = Wanted {
+            depth: pack
+                .graphics()
+                .map(|g| g.depth_stencil_hash)
+                .filter(|h| !self.depth.contains_key(h))
+                .collect(),
+            raster: pack
+                .graphics()
+                .map(|g| g.rasterizer_hash)
+                .filter(|h| !self.raster.contains_key(h))
+                .collect(),
+            blend: pack
+                .graphics()
+                .map(|g| g.blend_hash)
+                .filter(|h| !self.blend.contains_key(h))
+                .collect(),
+        };
+        self.finding = "book";
+        for b in depth {
+            self.try_depth(&mut want, b);
+        }
+        for b in raster {
+            self.try_raster(&mut want, b);
+        }
+        for b in blend {
+            self.try_blend(&mut want, b);
+        }
+        self.finding = "raster registers";
+        for g in pack.graphics() {
+            if want.raster.contains(&g.rasterizer_hash)
+                && let Some(b) = rasterizer_from_registers(g.packet)
+            {
+                self.try_raster(&mut want, &b);
+            }
+        }
+        self.finding = "one-byte change";
+        let depth_seeds: HashSet<_> = depth.iter().chain(self.depth.values()).copied().collect();
+        let raster_seeds: HashSet<_> = raster.iter().chain(self.raster.values()).copied().collect();
+        let blend_seeds: HashSet<_> = blend.iter().chain(self.blend.values()).copied().collect();
+        for b in depth_seeds {
+            if want.depth.is_empty() {
+                break;
+            }
+            one_byte(b, |v| self.try_depth(&mut want, &v));
+        }
+        for b in raster_seeds {
+            if want.raster.is_empty() {
+                break;
+            }
+            one_byte(b, |v| self.try_raster(&mut want, &v));
+        }
+        // Change each byte of a known blend and try setting inactive targets
+        // to each of the common uniform defaults.
+        for b in blend_seeds {
+            if want.blend.is_empty() {
+                break;
+            }
+            one_byte(b, |v| self.try_blend(&mut want, &v));
+        }
+        self.finding = "blend enumeration";
+        for b in blend {
+            for n in 1..8 {
+                let mut off = DEFAULT_TARGET;
+                off[7] = 0;
+                for target in [DEFAULT_TARGET, off, [0; 8], b[4..12].try_into().unwrap()] {
+                    let mut candidate = *b;
+                    for t in candidate[4 + 8 * n..].as_chunks_mut::<8>().0 {
+                        *t = target;
+                    }
+                    self.try_blend(&mut want, &candidate);
+                }
+            }
+        }
+    }
+
     fn try_depth(&mut self, want: &mut Wanted, b: &[u8]) {
         try_one(&mut self.depth, &mut want.depth, b).map(|h| self.source.insert(h, self.finding));
     }
@@ -124,6 +210,19 @@ impl Named {
                 blend_from_registers(&regs, &formats, |b| self.try_blend(want, &b));
             }
         }
+    }
+}
+
+fn one_byte<const N: usize>(mut b: [u8; N], mut f: impl FnMut([u8; N])) {
+    for i in 0..N {
+        let original = b[i];
+        for v in 0..=u8::MAX {
+            if v != original {
+                b[i] = v;
+                f(b);
+            }
+        }
+        b[i] = original;
     }
 }
 
@@ -627,15 +726,86 @@ pub fn stream<'a>(
     mesh: bool,
     pixel: Option<&'a [u8]>,
 ) -> Result<Stream<'a>, Unnamed> {
+    stream_inner(g, named, first, mesh, pixel, false)
+}
+
+/// A reproducible baseline for recipe deltas. If a compact hash is still
+/// unnamed, fall back to the register image and then to a valid default.
+pub fn recipe_stream<'a>(
+    g: &Graphics,
+    named: &Named,
+    first: &'a [u8],
+    mesh: bool,
+    pixel: Option<&'a [u8]>,
+) -> Result<Stream<'a>, Unnamed> {
+    stream_inner(g, named, first, mesh, pixel, true)
+}
+
+fn stream_inner<'a>(
+    g: &Graphics,
+    named: &Named,
+    first: &'a [u8],
+    mesh: bool,
+    pixel: Option<&'a [u8]>,
+    fallback: bool,
+) -> Result<Stream<'a>, Unnamed> {
+    let mut defaults = Named::default();
+    if fallback {
+        if !named.depth.contains_key(&g.depth_stencil_hash) {
+            let mut depth = None;
+            if let Some(regs) = registers(g.packet) {
+                depth_from_registers(&regs, |d| {
+                    depth.get_or_insert(d);
+                });
+            }
+            defaults.depth.insert(
+                g.depth_stencil_hash,
+                depth.unwrap_or([
+                    0, 0, 8, 0, 255, 255, 1, 1, 1, 8, 1, 1, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                ]),
+            );
+        }
+        if !named.raster.contains_key(&g.rasterizer_hash) {
+            defaults.raster.insert(
+                g.rasterizer_hash,
+                rasterizer_from_registers(g.packet)
+                    .unwrap_or([3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0]),
+            );
+        }
+        if !named.blend.contains_key(&g.blend_hash) {
+            let mut blend = None;
+            if let (Some(regs), Some(formats)) = (registers(g.packet), g.target_formats()) {
+                blend_from_registers(&regs, &formats, |b| {
+                    blend.get_or_insert(b);
+                });
+            }
+            defaults.blend.insert(
+                g.blend_hash,
+                blend.unwrap_or_else(|| {
+                    let mut b = [0; BLEND];
+                    for t in b[4..].as_chunks_mut::<8>().0 {
+                        *t = DEFAULT_TARGET;
+                    }
+                    b
+                }),
+            );
+        }
+    }
     let depth = named
         .depth
         .get(&g.depth_stencil_hash)
+        .or_else(|| defaults.depth.get(&g.depth_stencil_hash))
         .ok_or(Unnamed::DepthStencil)?;
     let raster = named
         .raster
         .get(&g.rasterizer_hash)
+        .or_else(|| defaults.raster.get(&g.rasterizer_hash))
         .ok_or(Unnamed::Rasterizer)?;
-    let blend = named.blend.get(&g.blend_hash).ok_or(Unnamed::Blend)?;
+    let blend = named
+        .blend
+        .get(&g.blend_hash)
+        .or_else(|| defaults.blend.get(&g.blend_hash))
+        .ok_or(Unnamed::Blend)?;
     let (Some(formats), Some((depth_format, _, topology)), Some((_, count, quality)), Some(inputs)) = (
         g.target_formats(),
         g.depth_targets_topology(),
@@ -931,7 +1101,8 @@ mod tests {
     #[test]
     fn packet_decodes_rasterizer_matching_cityhash() {
         let mut pkt = vec![0u8; 0x17c];
-        let put = |pkt: &mut [u8], o: usize, v: u32| pkt[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put =
+            |pkt: &mut [u8], o: usize, v: u32| pkt[o..o + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut pkt, 4, 4); // VS packet: base = 0x74
         let base = 0x74;
         put(&mut pkt, base + 0x28, 0xc08_0000); // depth clip off

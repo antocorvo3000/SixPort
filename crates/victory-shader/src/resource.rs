@@ -392,6 +392,15 @@ fn track_resources(
                         .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
+                // FLAT can also point into LDS or scratch. Record an address
+                // only when it traces to a known root or the code table.
+                Fields::Flat { addr, saddr, offset, .. }
+                    if crate::emit::shader_pages() && inst.name().starts_with("flat_") =>
+                {
+                    if let Ok(address) = t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset) {
+                        out.scalar.push((site, address));
+                    }
+                }
                 _ => {}
             }
             if !first_lane.is_empty() {

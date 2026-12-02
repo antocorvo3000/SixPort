@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,3 +29,55 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  # Every push to main (and a run by hand): the release build as VIPort.exe,
+  # published in the release with the fixed tag `latest` in place of the
+  # previous one.
+  release:
+    needs: check
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: cargo build --release -p victory --locked
+      - name: VIPort.exe and its SHA-256
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/victory.exe dist/VIPort.exe
+          cd dist
+          sha256sum VIPort.exe > VIPort.exe.sha256
+          cat VIPort.exe.sha256
+      - name: Publish to the release `latest`
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Ultima build di \`main\`: scarica **VIPort.exe**, mettilo nella cartella del gioco (quella con shaders.rpf) e aprilo con un doppio clic."
+            echo
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Data: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo
+            echo '```'
+            git log -1 --format=%B "$GITHUB_SHA"
+            echo '```'
+          } > notes.md
+          # The tag follows main.
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          if gh release view latest > /dev/null 2>&1; then
+            gh release edit latest --prerelease --title "VI Port - ultima build" --notes-file notes.md
+          else
+            gh release create latest --prerelease --title "VI Port - ultima build" --notes-file notes.md --verify-tag
+          fi
+          gh release upload latest dist/VIPort.exe dist/VIPort.exe.sha256 --clobber

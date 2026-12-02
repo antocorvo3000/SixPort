@@ -40,6 +40,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "docs/logo.png",
         "the project's logo, the owner's own artwork, nothing from the game (owner's decision, 2026-12-02; docs/asset-policy.md)",
     ),
+    (
+        "fonts/KaushanScript-Regular.ttf",
+        "the launcher's title font, Kaushan Script under the SIL Open Font License (fonts/OFL.txt), nothing from the game (owner's decision, 2026-12-02; docs/asset-policy.md)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

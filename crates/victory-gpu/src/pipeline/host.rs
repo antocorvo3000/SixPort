@@ -245,7 +245,7 @@ impl GraphicsState {
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
-    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) {
+    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8, adapt_targets: bool) {
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -307,9 +307,8 @@ impl GraphicsState {
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
                     for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::target_format(crate::resource::pc_format(
-                            f.0 as u32,
-                        )) as i32;
+                        let format = crate::resource::pc_format(f.0 as u32);
+                        f.0 = if adapt_targets { crate::resource::target_format(format) } else { format } as i32;
                     }
                 }
                 16 => {
@@ -1434,7 +1433,7 @@ mod tests {
             },
         );
         // SAFETY: `sub` is a complete subobject 21.
-        unsafe { g.read(21, (&raw const sub).cast()) };
+        unsafe { g.read(21, (&raw const sub).cast(), false) };
         assert!(g.depth_bounds);
         assert!(g.describe().contains("depth-bounds"));
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;

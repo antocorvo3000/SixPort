@@ -4,6 +4,20 @@
 
 # SixPort
 
+## Download
+
+1. Get **VIPort.exe** from the [latest release](https://github.com/antocorvo3000/SixPort/releases/tag/latest) (built
+   from every commit to `main`; `VIPort.exe.sha256` next to it).
+2. Put it in the game's folder, the one with `shaders.rpf` and the game's executable.
+3. Double-click it. The first start prepares shaders, textures and pipelines (a window shows the progress; this
+   takes a while once, later starts skip what is ready), then the game starts. The gear opens the Settings (game
+   folder, resolution, desktop shortcut).
+
+Windows may warn that the program is not signed (More info, Run anyway). Every command below works with it as
+well (`VIPort.exe run ...`, `VIPort.exe translate ...`).
+
+## What it is
+
 A Windows x64 compatibility layer that runs the Xbox Series build of Grand Theft Auto VI (1.0.2.1) on a PC. The
 console's own code runs natively; SixPort provides the console's system services and translates its GPU work
 (GFX10 / RDNA2 shaders to DXIL) for Direct3D 12.
@@ -150,8 +164,8 @@ Requirements: Windows 10/11 x64, an AVX2 CPU, a Direct3D 12 GPU with shader mode
 cargo build --release -p victory
 ```
 
-The easiest way to play is the launcher, which prepares the shaders when the build changes, warms the pipelines and
-starts the game:
+The easiest way to play is the launcher (`victory.exe` started with no arguments opens it), which prepares the
+shaders when the build changes, warms the pipelines and starts the game:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\launcher.ps1
@@ -163,11 +177,15 @@ translator or to a `VICTORY_OPT_*` switch needs a new pre-build):
 ```powershell
 $env:VICTORY_SKIP_PIPELINES = (Get-Content docs\skip-amd.txt -Raw).Trim()
 target\release\victory.exe translate --cache --pipelines --jobs 8 <game dir>\shaders.rpf
+target\release\victory.exe warm
 target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
 `docs\skip-amd.txt` names the one shader that hangs the AMD driver's compiler; it is skipped. Press A on the start
 screen. Stay windowed.
+
+Warm also builds the [pipeline recipe registry](docs/pipeline-recipes.md) from the local shader pack
+when the pack matches the recipes shipped in the build.
 
 ## License
 

@@ -41,6 +41,7 @@ use victory_game::{sgd5, shaderpack};
 use victory_gpu::pipeline::{self, Prebuild};
 use victory_shader::{Container, FourCC, HwStage, native_programs};
 
+use crate::progress::{Count, Progress};
 use crate::shader::{MAX_FILE, Source, sources};
 
 /// Where a native program's container is: file, source, and its stage.
@@ -62,7 +63,8 @@ const CRASHED_FILE: &str = "prebuild-crashed.txt";
 /// Pipelines made between two saves of the library, at most.
 const SAVE_EVERY: usize = 200;
 
-pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>, progress: &Progress) -> Result<()> {
+    progress.step("reading");
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = Instant::now();
@@ -77,16 +79,8 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     victory_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     let store_key = pipeline::prebuild_translation_key();
     println!("cache        {}", dir.display());
-    let files: Vec<(PathBuf, Vec<u8>)> = paths
-        .iter()
-        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
-        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
-        .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
-        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
-        .collect();
-    let found = (files.iter())
-        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || sgd5::is_sgd5(d))
-        .find_map(|(p, d)| Some((p, shaderpack::find(d)?)));
+    let files = source_files(&paths);
+    let found = find_pack(&files);
     let Some((pack_path, pack)) = found else {
         println!("pipelines    no shader pack among the files: nothing to pre-build");
         return Ok(());
@@ -183,8 +177,14 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
 
     let mut jobs: Vec<Job> = (0..compute.len()).map(Job::Compute).collect();
     jobs.extend((0..graphics.len()).map(Job::Graphics));
+    progress.step("checking");
+    progress.set(Count::Total, jobs.len() as u64);
     let skipped: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
-    let skip = |why: String| *lock(&skipped).entry(why).or_default() += 1;
+    // A pipeline not made, why, and which problem it counts as.
+    let skip = |why: String, count: Count| {
+        *lock(&skipped).entry(why).or_default() += 1;
+        progress.add(count, 1);
+    };
     let done: HashSet<String> = if pipeline::refresh_requested() {
         HashSet::new()
     } else {
@@ -210,24 +210,36 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     each(&jobs, threads, |job| {
         with(job, &mut |p| match p {
-            Ok(p) if done.contains(&p.key()) => drop(already.fetch_add(1, Ordering::Relaxed)),
-            Ok(p) if crashed.contains(&p.key()) => skip("the host driver died on it in an earlier pre-build".into()),
+            Ok(p) if done.contains(&p.key()) => {
+                already.fetch_add(1, Ordering::Relaxed);
+                progress.add(Count::Already, 1);
+                progress.add(Count::Done, 1);
+            }
+            Ok(p) if crashed.contains(&p.key()) => {
+                skip("the host driver died on it in an earlier pre-build".into(), Count::Quarantined);
+                progress.add(Count::Done, 1);
+            }
             Ok(p) => {
                 if let Some(why) = p.skipped() {
-                    skip(why);
+                    skip(why, Count::Skipped);
+                    progress.add(Count::Done, 1);
                 } else if suspects.contains(&p.key()) {
                     lock(&first).push(job);
                 } else {
                     lock(&todo).push((!pipeline::wanted_early(&p.key()), job));
                 }
             }
-            Err(why) => skip(why),
+            Err(why) => {
+                skip(why, Count::Skipped);
+                progress.add(Count::Done, 1);
+            }
         })
     });
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
     todo.sort_by_key(|&(later, _)| later);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
     let first = first.into_inner().unwrap_or_else(|e| e.into_inner());
+    progress.step(if std::env::var_os("VICTORY_MAKE_SLOW").is_some() { "slow" } else { "making" });
     println!(
         "pipelines    {} in the pack, {} already pre-built, {} to make on {threads} threads",
         jobs.len(),
@@ -260,9 +272,10 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         with(job, &mut |p| {
             let p = match p {
                 Ok(p) => p,
-                Err(why) => return skip(why),
+                Err(why) => return skip(why, Count::Skipped),
             };
             let key = p.key();
+            progress.item(&key);
             {
                 // Before the driver sees it: the culprit if it dies.
                 let mut o = lock(&out);
@@ -274,11 +287,15 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             let made = p.make();
             note_inflight(&key, false);
             match made {
-                Ok(()) => lock(&pending).push(key),
-                Err(why) => skip(why),
+                Ok(()) => {
+                    lock(&pending).push(key);
+                    progress.add(Count::Ready, 1);
+                }
+                Err(why) => skip(why, Count::Refused),
             }
         });
         finished.fetch_add(1, Ordering::Relaxed);
+        progress.add(Count::Done, 1);
     };
     // The suspects of a crash, alone: the one the driver dies on is named.
     first.iter().for_each(|&job| make_one(job));
@@ -314,6 +331,7 @@ pub fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
         }
     });
+    progress.step("saving");
     save(&dir, &pending, &mut listed, store_key.as_deref());
     let _ = std::fs::remove_file(dir.join(INFLIGHT_FILE));
     let (made, loaded) = pipeline::pipeline_counts();
@@ -415,7 +433,7 @@ fn each(jobs: &[Job], threads: usize, f: impl Fn(Job) + Sync) {
 }
 
 /// The hash instructions each native program of a container starts with.
-fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
+pub(crate) fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
     let Ok(c) = Container::parse(bytes) else {
         return Vec::new();
     };
@@ -429,6 +447,21 @@ fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(crate) fn source_files(paths: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+    paths.iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+        .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
+        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
+        .collect()
+}
+
+pub(crate) fn find_pack(files: &[(PathBuf, Vec<u8>)]) -> Option<(&Path, std::borrow::Cow<'_, [u8]>)> {
+    files.iter()
+        .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || sgd5::is_sgd5(d))
+        .find_map(|(p, d)| Some((p.as_path(), shaderpack::find(d)?)))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

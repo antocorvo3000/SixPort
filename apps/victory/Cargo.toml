@@ -23,7 +23,15 @@ clap.workspace = true
 walkdir.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+windows-sys = { workspace = true, features = [
+    "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# The icon: docs/logo.png read and written as the icon's pictures (build.rs).
+png = "0.18"
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

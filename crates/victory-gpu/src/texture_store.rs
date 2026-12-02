@@ -612,6 +612,8 @@ fn remove_file(path: &Path) -> io::Result<()> {
 }
 
 const PENDING_MAGIC: &[u8; 8] = b"vts1pend";
+const PENDING_FIELDS: u64 = 68;
+const MAX_PENDING_PARTS: u32 = 64;
 
 fn pending_dir(folder: &Path) -> PathBuf {
     folder.join("pending")
@@ -662,7 +664,8 @@ fn invalid_pending() -> io::Error {
 /// Bytes after the magic and the content hash.
 fn encode_pending(job: &Job) -> Vec<u8> {
     let desc = &job.layout.desc;
-    let mut body = Vec::with_capacity(68 + job.parts.len() * 32 + job.tiled.len());
+    let mut body =
+        Vec::with_capacity(PENDING_FIELDS as usize + job.parts.len() * 32 + job.tiled.len());
     body.extend_from_slice(&job.format.to_le_bytes());
     push_u32(&mut body, job.first_level);
     push_u64(&mut body, job.linear_size as u64);
@@ -760,9 +763,10 @@ fn read_pending(path: &Path) -> io::Result<ReadPending> {
         return Err(invalid_pending());
     }
     let stored = read_exact_n(&mut file, 32)?;
+    let max_body = PENDING_FIELDS + u64::from(MAX_PENDING_PARTS) * 32 + QUEUE_BYTES;
     let mut body = Vec::new();
-    file.read_to_end(&mut body)?;
-    if stored.as_slice() != blake3::hash(&body).as_bytes() {
+    file.take(max_body + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > max_body || stored.as_slice() != blake3::hash(&body).as_bytes() {
         return Err(invalid_pending());
     }
     let mut cur = io::Cursor::new(body);
@@ -783,7 +787,7 @@ fn read_pending(path: &Path) -> io::Result<ReadPending> {
     let samples = read_u32_cursor(&mut cur)?;
     let swizzle = read_u32_cursor(&mut cur)?;
     let part_count = read_u32_cursor(&mut cur)?;
-    if part_count > 64 || linear_size > QUEUE_BYTES {
+    if part_count > MAX_PENDING_PARTS || linear_size > QUEUE_BYTES {
         return Err(invalid_pending());
     }
     let mut parts = Vec::with_capacity(part_count as usize);
@@ -870,6 +874,16 @@ pub struct WarmStats {
 /// before play, while the game is not holding the store lock. A fill whose
 /// rebuilt layout does not hash to the name of its file is left unstored.
 pub fn warm_textures(folder: &Path) -> io::Result<WarmStats> {
+    warm_textures_with(folder, &mut |_, _, _, _| {})
+}
+
+/// [`warm_textures`], telling `report` how far it is before each fill and
+/// once at the end: fills finished, fills found, the counts so far, and the
+/// fill it is on (none at the end).
+pub fn warm_textures_with(
+    folder: &Path,
+    report: &mut dyn FnMut(usize, usize, &WarmStats, Option<&Path>),
+) -> io::Result<WarmStats> {
     let mb = std::env::var("VICTORY_TEXTURE_STORE_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -880,15 +894,21 @@ pub fn warm_textures(folder: &Path) -> io::Result<WarmStats> {
             "texture store limit is zero",
         ));
     }
-    warm_at(folder, mb.saturating_mul(1 << 20))
+    warm_at(folder, mb.saturating_mul(1 << 20), crate::warm_threads(), report)
 }
 
-fn warm_at(folder: &Path, limit: u64) -> io::Result<WarmStats> {
+fn warm_at(
+    folder: &Path,
+    limit: u64,
+    threads: usize,
+    report: &mut dyn FnMut(usize, usize, &WarmStats, Option<&Path>),
+) -> io::Result<WarmStats> {
     victory_core::ensure_outside_repo(folder).map_err(io::Error::other)?;
     let mut disk = Disk::open(folder, limit)?;
     let pending = pending_dir(&disk.folder);
     let mut stats = WarmStats::default();
     if !pending.is_dir() {
+        report(0, 0, &stats, None);
         return Ok(stats);
     }
     let mut paths = Vec::new();
@@ -903,15 +923,55 @@ fn warm_at(folder: &Path, limit: u64) -> io::Result<WarmStats> {
         }
     }
     paths.sort();
-    for path in paths {
-        match finish_pending(&mut disk, &path) {
-            Ok(PendingOutcome::Converted) => stats.converted += 1,
-            Ok(PendingOutcome::Ready) => stats.ready += 1,
-            Ok(PendingOutcome::Failed) | Err(_) => stats.failed += 1,
+    let total = paths.len();
+    let count = |stats: &mut WarmStats, result| match result {
+        Ok(PendingOutcome::Converted) => stats.converted += 1,
+        Ok(PendingOutcome::Ready) => stats.ready += 1,
+        Ok(PendingOutcome::Failed) | Err(_) => stats.failed += 1,
+    };
+    let threads = threads.min(paths.len());
+    let index = disk.index.clone();
+    if threads <= 1 {
+        for (n, path) in paths.iter().enumerate() {
+            report(n, total, &stats, Some(path));
+            let fill = prepare_pending(&index, path);
+            count(&mut stats, finish_pending(&mut disk, path, fill));
         }
+    } else {
+        // Keep one result per worker and publish in path order, with the
+        // same disk budget and eviction order as a serial warm.
+        std::thread::scope(|scope| {
+            let receivers: Vec<_> = (0..threads)
+                .map(|start| {
+                    let (send, receive) = mpsc::sync_channel(0);
+                    let (paths, index) = (&paths, &index);
+                    scope.spawn(move || {
+                        for path in paths.iter().skip(start).step_by(threads) {
+                            if send.send(prepare_pending(index, path)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    receive
+                })
+                .collect();
+            for (n, path) in paths.iter().enumerate() {
+                report(n, total, &stats, Some(path));
+                let fill = receivers[n % threads]
+                    .recv()
+                    .expect("texture warm thread stopped");
+                count(&mut stats, finish_pending(&mut disk, path, fill));
+            }
+        });
     }
+    report(total, total, &stats, None);
     drop(disk);
     Ok(stats)
+}
+
+enum PendingFill {
+    Stored(Job),
+    Detiled(Hash, Vec<u8>),
 }
 
 enum PendingOutcome {
@@ -920,37 +980,51 @@ enum PendingOutcome {
     Failed,
 }
 
-fn finish_pending(disk: &mut Disk, path: &Path) -> io::Result<PendingOutcome> {
-    let Some(file_key) = pending_key(path) else {
-        return Ok(PendingOutcome::Failed);
-    };
-    let parsed = match read_pending(path) {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(PendingOutcome::Failed),
-    };
-    let Some(job) = job_from_pending(file_key, parsed) else {
-        return Ok(PendingOutcome::Failed);
-    };
-    if job.key != file_key {
-        return Ok(PendingOutcome::Failed);
+fn prepare_pending(index: &Index, path: &Path) -> Option<PendingFill> {
+    let key = pending_key(path)?;
+    let job = job_from_pending(key, read_pending(path).ok()?)?;
+    if stored(index, key) {
+        Some(PendingFill::Stored(job))
+    } else {
+        Some(PendingFill::Detiled(key, pending_linear(&job)?))
     }
-    let ready = disk
-        .index
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&file_key)
-        == Some(&true);
-    if ready {
+}
+
+fn stored(index: &Index, key: Hash) -> bool {
+    index.read().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&true)
+}
+
+fn pending_linear(job: &Job) -> Option<Vec<u8>> {
+    let linear = detile_job(job)?;
+    (linear.len() == job.linear_size).then_some(linear)
+}
+
+fn finish_pending(
+    disk: &mut Disk,
+    path: &Path,
+    fill: Option<PendingFill>,
+) -> io::Result<PendingOutcome> {
+    let Some(fill) = fill else {
+        return Ok(PendingOutcome::Failed);
+    };
+    let key = match &fill {
+        PendingFill::Stored(job) => job.key,
+        PendingFill::Detiled(key, _) => *key,
+    };
+    if stored(&disk.index, key) {
         let _ = remove_file(path);
         return Ok(PendingOutcome::Ready);
     }
-    let Some(linear) = detile_job(&job) else {
-        return Ok(PendingOutcome::Failed);
+    let linear = match fill {
+        PendingFill::Detiled(_, linear) => linear,
+        // An earlier store write can evict a ready texture while this
+        // fill is waiting for its turn to publish.
+        PendingFill::Stored(job) => match pending_linear(&job) {
+            Some(linear) => linear,
+            None => return Ok(PendingOutcome::Failed),
+        },
     };
-    if linear.len() != job.linear_size {
-        return Ok(PendingOutcome::Failed);
-    }
-    disk.write(file_key, &linear)?;
+    disk.write(key, &linear)?;
     let _ = remove_file(path);
     Ok(PendingOutcome::Converted)
 }
@@ -1179,7 +1253,10 @@ mod tests {
                 .write(true)
                 .open(entry_path(&disk.folder, keys[1]))
                 .unwrap();
-            older.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            // exFAT cannot represent the Unix epoch.
+            older
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))
+                .unwrap();
             assert!(disk.write(keys[0], &vec![0; 2 * size as usize]).is_err());
         }
         fs::write(folder.path().join(PENDING), body).unwrap();
@@ -1295,7 +1372,7 @@ mod tests {
         bytes[last] ^= 0xff;
         fs::write(&damaged, bytes).unwrap();
 
-        let stats = warm_at(folder.path(), 1 << 30).unwrap();
+        let stats = warm_at(folder.path(), 1 << 30, 2, &mut |_, _, _, _| {}).unwrap();
         assert_eq!(stats.converted, 1);
         assert_eq!(stats.ready, 0);
         assert_eq!(stats.failed, 2);
@@ -1309,12 +1386,36 @@ mod tests {
         drop(disk);
 
         write_pending(folder.path(), &job).unwrap();
-        let again = warm_at(folder.path(), 1 << 30).unwrap();
+        let again = warm_at(folder.path(), 1 << 30, 2, &mut |_, _, _, _| {}).unwrap();
         assert_eq!(again.converted, 0);
         assert_eq!(again.ready, 1);
         assert_eq!(again.failed, 2);
         assert!(!pending_path(folder.path(), key).exists());
         folder.close().unwrap();
+    }
+
+    #[test]
+    fn warm_rebuilds_an_entry_evicted_before_its_turn_to_publish() {
+        let folder = tempfile::tempdir().unwrap();
+        let (layout, tiled, conversion, digest) = chain();
+        let job = job_for(&layout, &tiled, &conversion, digest);
+        let linear = detile_job(&job).unwrap();
+        let mut disk = Disk::open(folder.path(), HEADER + linear.len() as u64).unwrap();
+        disk.write(job.key, &linear).unwrap();
+        write_pending(folder.path(), &job).unwrap();
+        let path = pending_path(folder.path(), job.key);
+        let fill = prepare_pending(&disk.index, &path);
+        assert!(matches!(fill, Some(PendingFill::Stored(_))));
+
+        disk.write(blake3::hash(b"an earlier warm fill"), &linear)
+            .unwrap();
+        assert!(!stored(&disk.index, job.key));
+        assert!(matches!(
+            finish_pending(&mut disk, &path, fill).unwrap(),
+            PendingOutcome::Converted
+        ));
+        assert!(stored(&disk.index, job.key));
+        assert!(!path.exists());
     }
 
     #[test]

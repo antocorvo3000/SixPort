@@ -89,7 +89,7 @@ impl Lower<'_> {
                 l.paged_buffer_load(inst, *base, *offset, soffset, count)
             })?
         } else {
-            let a = self.scalar.get(&site).copied().ok_or(UNPAGED)?;
+            let a = self.scalar.get(&site).copied().ok_or("an untracked paged scalar load")?;
             if a.param == CODE {
                 return Ok(false);
             }
@@ -107,23 +107,15 @@ impl Lower<'_> {
                         (self.add64(root, off), Category::PageScalar)
                     }
                     RootType::Table | RootType::ResourceHeap => {
-                        if !self.paged_buffer_descriptor(site, a, count)? {
+                        if !self.paged_buffer_descriptor(site, a, count, code)? {
                             return Ok(false);
                         }
-                        let off = self.paged_offset(a)?;
-                        let table = if rp.root == RootType::Table {
-                            self.host_word(RootType::Other(USER_TITLE_TABLE_OFFSET), rp.slot, 0)
-                        } else {
-                            self.s.m.i32(0)
-                        };
-                        let c = self.cur;
-                        let off = self.s.m.bin(c, Bin::Add, table, off);
-                        let k = self.s.m.i32(DESCRIPTOR_AT);
-                        let off = self.s.m.bin(c, Bin::Add, off, k);
-                        let heap = self.paged_heap_address();
-                        (self.add64(heap, off), Category::PageDescriptor)
+                        (self.paged_descriptor_address(a, true)?, Category::PageDescriptor)
                     }
-                    _ => return Err(UNPAGED),
+                    // The sampler handle still uses the host sampler heap.
+                    // descriptor_data refuses any unsupported numeric use.
+                    RootType::SamplerHeap => return Ok(false),
+                    _ => return Err("a paged scalar load from an unrecognized root"),
                 }
             };
             self.with_census_category(category, |l| l.page_load_dwords(addr, count, None, true))
@@ -166,6 +158,10 @@ impl Lower<'_> {
     /// A traced address's offset from its root parameter: the constant plus
     /// the computed term (the first lane's, where lanes hold it), modulo 2^32.
     fn paged_offset(&mut self, a: Address) -> Result<V, Why> {
+        self.paged_byte_offset(a, true)
+    }
+
+    fn paged_byte_offset(&mut self, a: Address, scalar: bool) -> Result<V, Why> {
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
         if let Some(value) = a.dynamic {
@@ -178,7 +174,7 @@ impl Lower<'_> {
                 };
                 self.x.p.blocks[b].insts.iter().any(writes)
             });
-            if per_lane {
+            if scalar && per_lane {
                 self.s.flags |= super::flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
                 d = self
@@ -188,6 +184,24 @@ impl Lower<'_> {
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
         Ok(off)
+    }
+
+    /// Title address of this slot's V#, including the original table offset
+    /// for root tables. Global loads keep the offset in each lane.
+    pub(super) fn paged_descriptor_address(&mut self, a: Address, scalar: bool) -> Result<V, Why> {
+        let rp = *self.x.native.layout.get(a.param).ok_or(UNPAGED)?;
+        let off = self.paged_byte_offset(a, scalar)?;
+        let table = if rp.root == RootType::Table {
+            self.host_word(RootType::Other(USER_TITLE_TABLE_OFFSET), rp.slot, 0)
+        } else {
+            self.s.m.i32(0)
+        };
+        let c = self.cur;
+        let off = self.s.m.bin(c, Bin::Add, table, off);
+        let k = self.s.m.i32(DESCRIPTOR_AT);
+        let off = self.s.m.bin(c, Bin::Add, off, k);
+        let heap = self.paged_heap_address();
+        Ok(self.add64(heap, off))
     }
 
     /// The address of a scalar load by the SGPR pair at `base` (48 bits),
@@ -272,54 +286,89 @@ impl Lower<'_> {
         Ok(out)
     }
 
-    /// Whether the descriptor load at `site` (`count` dwords at `a`, a table
-    /// or the view heap) reads a buffer's descriptor: what the program uses
-    /// it as (a buffer instruction or `s_buffer_load`; an image instruction
-    /// or a sampler), else, read only as numbers, the size of the table
-    /// range it lies in. A buffer's must lie in the console descriptor's 16
-    /// bytes of its slot. A load used both ways, or used as nothing known,
-    /// fails the paged translation.
-    // shortcut: a computed term of the load's offset is taken for whole
-    // slots (the console compiler's index times 32).
-    fn paged_buffer_descriptor(&self, site: Site, a: Address, count: u32) -> Result<bool, Why> {
-        let x = self.x;
-        let (mut buffer, mut other) = (false, false);
-        for d in &x.res.descriptors {
-            let leaves = d.source.leaves();
-            if !leaves
-                .iter()
-                .any(|l| matches!(**l, Source::Loaded { load, .. } if load == site))
-            {
+    /// Classify a descriptor by its consumers, including a separate load of
+    /// the same slot and width. A program can query a descriptor's size from
+    /// one load and use another copy as the resource of an instruction.
+    fn paged_descriptor_kind(
+        &self,
+        site: Site,
+        address: Address,
+        reloads: bool,
+    ) -> Result<Option<bool>, Why> {
+        let inst = &self.x.p.blocks[site.0].insts[site.1];
+        let (mut buffer, mut mirrored) = (false, false);
+        for d in &self.x.res.descriptors {
+            if !d.source.leaves().iter().any(|leaf| {
+                let Source::Loaded { load, .. } = **leaf else {
+                    return false;
+                };
+                load == site
+                    || (reloads
+                        && self.scalar.get(&load) == Some(&address)
+                        && self.x.p.blocks[load.0].insts[load.1].name() == inst.name())
+            }) {
                 continue;
             }
-            let ui = &x.p.blocks[d.site.0].insts[d.site.1];
-            match (d.role, &ui.fields) {
-                (Role::Sampler, _) => other = true,
-                (_, Fields::Image { .. }) if ui.name().starts_with("image_bvh") => {
-                    return Err(UNPAGED);
+            let user = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            match (d.role, &user.fields) {
+                (Role::Sampler, _) => mirrored = true,
+                (_, Fields::Image { .. }) if user.name().starts_with("image_bvh") => {
+                    return Err("a paged scalar load of a BVH descriptor");
                 }
-                (_, Fields::Image { .. }) => other = true,
+                (_, Fields::Image { .. }) => mirrored = true,
                 (_, Fields::Buffer { .. } | Fields::Smem { .. }) => buffer = true,
-                _ => return Err(UNPAGED),
+                _ => return Err("a paged scalar load used by an unrecognized instruction"),
             }
         }
-        if !buffer && !other {
+        match (buffer, mirrored) {
+            (true, true) => Err("a paged scalar load used as both a buffer and an image"),
+            (true, false) => Ok(Some(true)),
+            (false, true) => Ok(Some(false)),
+            (false, false) => Ok(None),
+        }
+    }
+
+    /// The scalar load must stay within the buffer words of one slot.
+    fn paged_buffer_descriptor(
+        &self,
+        site: Site,
+        address: Address,
+        count: u32,
+        code: u8,
+    ) -> Result<bool, Why> {
+        let buffer = if let Some(buffer) = self.paged_descriptor_kind(site, address, false)? {
+            buffer
+        } else if let Some(buffer) = self.paged_descriptor_kind(site, address, true)? {
+            buffer
+        } else {
             match self.used_kind(&Source::Loaded {
                 load: site,
                 first: 0,
             }) {
-                Some(u) if u.kind == crate::native::ResourceType::Sampler || u.dwords == 8 => {
-                    other = true;
+                Some(u) if u.kind == crate::native::ResourceType::Sampler || u.dwords == 8 => false,
+                Some(u) if u.dwords == 4 => true,
+                // The resource-heap address walker uses only the low address
+                // and masked high bits of an aligned buffer slot.
+                None if count == 4 && self.picked_address_words(site, code) => true,
+                _ => {
+                    if std::env::var_os("VICTORY_DESC_WHY").is_some() {
+                        let inst = &self.x.p.blocks[site.0].insts[site.1];
+                        eprintln!(
+                            "PAGED-DESC-WHY {:x} {} root={:?} dynamic={} slot_offset={} lane_copied={}",
+                            inst.machine.offset,
+                            inst.name(),
+                            self.x.native.layout[address.param].root,
+                            address.dynamic.is_some(),
+                            address.offset % SLOT,
+                            self.x.res.lane_copied.contains(&site),
+                        );
+                    }
+                    return Err("a paged scalar load of an unclassified heap descriptor");
                 }
-                Some(u) if u.dwords == 4 => buffer = true,
-                _ => return Err(UNPAGED),
             }
-        }
-        if buffer && other {
-            return Err(UNPAGED);
-        }
-        if buffer && a.offset % SLOT + 4 * count > DESCRIPTOR_AT {
-            return Err(UNPAGED);
+        };
+        if buffer && address.offset % SLOT + 4 * count > DESCRIPTOR_AT {
+            return Err("a paged scalar descriptor load outside the buffer words");
         }
         Ok(buffer)
     }

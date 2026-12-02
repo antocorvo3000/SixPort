@@ -6,7 +6,12 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 mod prebuild;
+#[cfg(windows)]
+mod progress;
+mod recipes;
 mod run;
 mod shader;
 mod translate;
@@ -29,6 +34,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// With `translate --cache`, `warm` and `warm-textures`: append what the
+    /// command is doing to this file, one JSON object a line (for a window
+    /// to show; see `progress.rs`).
+    #[arg(long, global = true, value_name = "FILE")]
+    progress: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -105,7 +115,7 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (on Windows, cache warm-up defaults to a CPU and RAM budget).
         #[arg(long)]
         jobs: Option<usize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
@@ -122,6 +132,8 @@ enum Command {
         cache: bool,
     },
     /// Make the pipeline book's pipelines before running the title.
+    ///
+    /// Set VICTORY_WARM_THREADS to override the CPU and RAM budget.
     #[cfg(windows)]
     Warm {
         /// Check at most this many pipelines.
@@ -133,10 +145,27 @@ enum Command {
         /// Check only keys an earlier run requested for draws or dispatches.
         #[arg(long)]
         used: bool,
+        /// Read a separate book directory while saving to the configured host cache.
+        #[arg(long, conflicts_with = "recipes")]
+        book: Option<PathBuf>,
+        /// Build a book from this recipe registry and the local shader pack.
+        #[arg(long, conflicts_with = "used")]
+        recipes: Option<PathBuf>,
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Inspect, generate, export or rebuild a pipeline recipe registry.
+    #[cfg(windows)]
+    PipelineRecipes {
+        /// Local shader source files or directories. Defaults to the configured shader pack.
+        #[arg(long, global = true)]
+        shaders: Vec<PathBuf>,
+        #[command(subcommand)]
+        action: recipes::Action,
+    },
     /// Detile texture-store fills left under the cache before running the title.
+    ///
+    /// Set VICTORY_WARM_THREADS to override the CPU and RAM budget.
     #[cfg(windows)]
     WarmTextures,
     /// Prepare, map and bind a title executable; with --execute, run it.
@@ -176,6 +205,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // No arguments (VIPort.exe double-clicked): the launcher, see `launcher.rs`.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
+        return launcher::start();
+    }
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -231,11 +265,15 @@ fn main() -> Result<()> {
             jobs,
             cache: true,
             ..
-        } => prebuild::run(paths, jobs),
+        } => prepare(cli.progress.as_deref(), "shaders", |p| prebuild::run(paths, jobs, p)),
         #[cfg(windows)]
-        Command::Warm { limit, again, used, these } => warm::run(limit, again, used, these),
+        Command::Warm { limit, again, used, book, recipes, these } => prepare(cli.progress.as_deref(), "pipelines", |p| {
+            warm::run(limit, again, used, book, recipes, these, p)
+        }),
         #[cfg(windows)]
-        Command::WarmTextures => warm_textures::run(),
+        Command::PipelineRecipes { action, shaders } => recipes::run(action, shaders),
+        #[cfg(windows)]
+        Command::WarmTextures => prepare(cli.progress.as_deref(), "textures", warm_textures::run),
         Command::Translate {
             paths,
             validate,
@@ -268,6 +306,20 @@ fn main() -> Result<()> {
         } => run::run(&exe, unimplemented, strict, execute, console),
         Command::Config => show_config(),
     }
+}
+
+/// A preparation command, its progress in `file` if given: the last line says
+/// whether it ended well (and why not).
+#[cfg(windows)]
+fn prepare(
+    file: Option<&std::path::Path>,
+    phase: &'static str,
+    command: impl FnOnce(&progress::Progress) -> Result<()>,
+) -> Result<()> {
+    let progress = progress::Progress::open(file, phase)?;
+    let result = command(&progress);
+    progress.finish(result.as_ref().err().map(|e| format!("{e:#}")).as_deref());
+    result
 }
 
 fn show_config() -> Result<()> {

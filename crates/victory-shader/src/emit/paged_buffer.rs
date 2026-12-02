@@ -4,6 +4,7 @@ use super::{
     Attr, Bin, Cast, Fields, HwStage, Inst, Lower, Numeric, Operand, Reg, RootType, Source, V, Why,
     buffer_format, flags, pred,
 };
+use crate::native::DXGI_TO_GFX10_BUFFER_FORMAT;
 
 /// Values shared by the components of one MUBUF or MTBUF instruction.
 struct BufferAddress {
@@ -129,6 +130,8 @@ impl Lower<'_> {
             };
             return self.paged_buffer_format(
                 inst, data, &address, guard, words[3], *format, count, d16, store,
+                from_heap && !offen && *offset == 0 && self.const_u32(scalar_offset) == Some(0),
+                (b, i),
             );
         }
         let (count, bytes, signed) = match suffix {
@@ -334,18 +337,18 @@ impl Lower<'_> {
         self.s.m.bin(self.cur, Bin::And, x, mask)
     }
 
-    fn page_zext(&mut self, x: V) -> V {
+    pub(super) fn page_zext(&mut self, x: V) -> V {
         let ty = self.s.m.int(64);
         self.s.m.cast(self.cur, Cast::ZExt, x, ty)
     }
 
-    fn page_align(&mut self, address: V, alignment: i64) -> V {
+    pub(super) fn page_align(&mut self, address: V, alignment: i64) -> V {
         let ty = self.s.m.int(64);
         let mask = self.s.m.int_const(ty, -alignment);
         self.s.m.bin(self.cur, Bin::And, address, mask)
     }
 
-    fn paged_narrow_load(&mut self, address: V, bytes: u32, valid: V, wave: bool) -> V {
+    pub(super) fn paged_narrow_load(&mut self, address: V, bytes: u32, valid: V, wave: bool) -> V {
         let aligned = self.page_align(address, 4);
         let low_addr = self.s.m.cast(self.cur, Cast::Trunc, address, self.s.t.i32);
         let within = self.page_field(low_addr, 0, 3);
@@ -368,7 +371,7 @@ impl Lower<'_> {
         self.s.m.bin(self.cur, Bin::Or, low, high)
     }
 
-    fn paged_narrow_store(&mut self, address: V, x: V, bits: u32, valid: V, wave: bool) {
+    pub(super) fn paged_narrow_store(&mut self, address: V, x: V, bits: u32, valid: V, wave: bool) {
         let c = self.cur;
         let aligned = self.page_align(address, 4);
         let low = self.s.m.cast(c, Cast::Trunc, address, self.s.t.i32);
@@ -542,10 +545,23 @@ impl Lower<'_> {
         count: u32,
         d16: bool,
         store: bool,
+        heap_store: bool,
+        site: super::Site,
     ) -> Result<(), Why> {
         let vformat = self.page_field(meta, 12, 0x7f);
         let fixed = explicit.or_else(|| self.const_u32(vformat).map(|n| n as u8));
         if store {
+            if fixed.is_none() && heap_store && count == 4 {
+                let source = self.descriptors[&(site, false)];
+                if !source.leaves().iter().all(|leaf| matches!(leaf, Source::Loaded { first: 0, .. })) {
+                    return Err("a paged typed store with dynamic format");
+                }
+                let values = self.vgprs(inst, data, if d16 { 2 } else { 4 })?;
+                let half_alias = d16 && super::half_views_on()
+                    && self.table_place(source).is_some_and(|p| self.halves_only.contains(&p));
+                self.paged_dynamic_store(address, guard, vformat, &values, d16, half_alias);
+                return Ok(());
+            }
             let format = fixed.ok_or("a paged typed store with dynamic format")?;
             let (bits, _) = buffer_format(format).ok_or("a paged typed store format")?;
             if !bits.iter().all(|&b| b == 32)
@@ -635,6 +651,173 @@ impl Lower<'_> {
                 (at, Some(load))
             })
             .collect()
+    }
+
+    /// Full-element stores through V#s written by the runtime. Dispatch on
+    /// the unified format, then translate the packed bytes through the page
+    /// table once, after all format cases have joined.
+    fn paged_dynamic_store(
+        &mut self,
+        address: &BufferAddress,
+        guard: Option<V>,
+        format: V,
+        values: &[V],
+        d16: bool,
+        half_alias: bool,
+    ) {
+        let zero = self.s.m.i32(0);
+        let mut packed = vec![zero; 5]; // size, then up to four dwords
+        let end = self.s.m.new_block();
+        let mut incoming = Vec::new();
+        for &(_, code) in DXGI_TO_GFX10_BUFFER_FORMAT {
+            let (bits, numeric) = buffer_format(code).expect("runtime buffer format");
+            let case = self.s.m.new_block();
+            let next = self.s.m.new_block();
+            let code = self.s.m.i32(u32::from(code));
+            let selected = self.s.m.cmp(self.cur, pred::EQ, format, code);
+            self.s.m.terminate(self.cur, super::Term::CondBr(selected, case, next));
+            self.cur = case;
+            let size = bits.iter().sum::<u32>() / 8;
+            packed.fill(zero);
+            packed[0] = self.s.m.i32(size);
+            let mut bit = 0;
+            for (k, &width) in bits.iter().enumerate() {
+                let mut x = values[if d16 { k / 2 } else { k }];
+                if d16 {
+                    x = self.page_field(x, 16 * (k as u32 & 1), 0xffff);
+                }
+                let x = self.paged_store_channel(x, width, numeric, d16, half_alias);
+                let word = 1 + (bit / 32) as usize;
+                let shift = self.s.m.i32(bit % 32);
+                let x = self.s.m.bin(case, Bin::Shl, x, shift);
+                packed[word] = self.s.m.bin(case, Bin::Or, packed[word], x);
+                bit += width;
+            }
+            self.s.m.terminate(case, super::Term::Br(end));
+            incoming.push((case, packed.clone()));
+            self.cur = next;
+        }
+        self.s.m.terminate(self.cur, super::Term::Br(end));
+        incoming.push((self.cur, vec![zero; 5])); // invalid or unbound V#
+        self.cur = end;
+        for (k, v) in packed.iter_mut().enumerate() {
+            *v = self.s.m.phi(end, self.s.t.i32);
+            self.s.m.set_phi(*v, incoming.iter().map(|(b, v)| (v[k], *b)).collect());
+        }
+        let width = packed[0];
+        let (at, valid) = self.paged_buffer_span(address, 0, width, guard);
+        let four = self.s.m.i32(4);
+        let wide = self.s.m.cmp(self.cur, pred::IUGE, width, four);
+        let wide = self.s.m.bin(self.cur, Bin::And, valid, wide);
+        let words = self.paged_format_span(address, 4, wide, Some(width));
+        self.page_write_words(&words, &packed[1..], address.wave);
+        for bytes in [1, 2] {
+            let size = self.s.m.i32(bytes);
+            let narrow = self.s.m.cmp(self.cur, pred::EQ, width, size);
+            let valid = self.s.m.bin(self.cur, Bin::And, valid, narrow);
+            self.paged_narrow_store(at, packed[1], bytes * 8, valid, address.wave);
+        }
+    }
+
+    fn paged_store_channel(&mut self, x: V, width: u32, numeric: Numeric, d16: bool, half_alias: bool) -> V {
+        let c = self.cur;
+        let mask = self.s.m.i32(u32::MAX >> (32 - width));
+        let x = match numeric {
+            Numeric::Uint | Numeric::Sint => {
+                let signed = matches!(numeric, Numeric::Sint);
+                let x = if signed && d16 {
+                    let shift = self.s.m.i32(16);
+                    let x = self.s.m.bin(c, Bin::Shl, x, shift);
+                    self.s.m.bin(c, Bin::AShr, x, shift)
+                } else if d16 {
+                    x
+                } else {
+                    let f = self.as_float(x);
+                    let f = self.nan_guard(f, false);
+                    self.as_int(f)
+                };
+                if width == 32 {
+                    return x;
+                }
+                if signed {
+                    let end = 1u32 << (width - 1);
+                    let (lo, hi) = (self.s.m.i32(end.wrapping_neg()), self.s.m.i32(end - 1));
+                    let x = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 37, &[x, lo]);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 38, &[x, hi])
+                } else {
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[x, mask])
+                }
+            }
+            _ => {
+                let f = if d16 {
+                    if half_alias && width == 16 && matches!(numeric, Numeric::Float) {
+                        return x;
+                    }
+                    self.s.op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[x])
+                } else {
+                    self.as_float(x)
+                };
+                let f = self.nan_guard(f, false);
+                match numeric {
+                    Numeric::Float if width == 32 => return self.as_int(f),
+                    Numeric::Float if width == 16 => {
+                        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f])
+                    }
+                    Numeric::Float => self.paged_small_float(f, width),
+                    Numeric::Unorm | Numeric::Snorm => {
+                        let signed = matches!(numeric, Numeric::Snorm);
+                        let hi = self.s.m.f32(1.0f32.to_bits());
+                        let lo = self.s.m.f32(if signed { (-1.0f32).to_bits() } else { 0 });
+                        let f = self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 35, &[f, lo]);
+                        let f = self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 36, &[f, hi]);
+                        let max = ((1u32 << (width - u32::from(signed))) - 1) as f32;
+                        let max = self.s.m.f32(max.to_bits());
+                        let scaled = self.s.m.bin(c, Bin::Mul, f, max);
+                        let rounded = self.s.op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 26, &[scaled]);
+                        self.s.m.cast(c, Cast::FpToSi, rounded, self.s.t.i32)
+                    }
+                    _ => unreachable!("runtime buffer format"),
+                }
+            }
+        };
+        self.s.m.bin(c, Bin::And, x, mask)
+    }
+
+    /// Pack unsigned floating point with a five-bit exponent, directly from
+    /// f32 so rounding the mantissa does not go through an intermediate half.
+    fn paged_small_float(&mut self, f: V, width: u32) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let zero = self.s.m.i32(0);
+        let magnitude = self.page_field(x, 0, 0x7fff_ffff);
+        let exponent = self.page_field(x, 23, 255);
+        let mantissa = self.page_field(x, 0, 0x7f_ffff);
+        let m = width - 5;
+        let normal_exponent = self.s.m.i32(113);
+        let is_normal = self.s.m.cmp(c, pred::IUGE, exponent, normal_exponent);
+        let normal_shift = self.s.m.i32(23 - m);
+        let subnormal_bias = self.s.m.i32(136 - m);
+        let subnormal_shift = self.s.m.bin(c, Bin::Sub, subnormal_bias, exponent);
+        let shift = self.s.m.select(c, is_normal, normal_shift, subnormal_shift);
+        let max_shift = self.s.m.i32(25);
+        let shift = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[shift, max_shift]);
+        let rebias = self.s.m.i32(112 << 23);
+        let normal = self.s.m.bin(c, Bin::Sub, magnitude, rebias);
+        let implicit_bit = self.s.m.i32(1 << 23);
+        let subnormal = self.s.m.bin(c, Bin::Or, mantissa, implicit_bit);
+        let value = self.s.m.select(c, is_normal, normal, subnormal);
+        let value = self.s.m.bin(c, Bin::LShr, value, shift);
+        let max_finite = self.s.m.i32((31 << m) - 1);
+        let value = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[value, max_finite]);
+        let float_inf = self.s.m.i32(0x7f80_0000);
+        let infinity = self.s.m.i32(31 << m);
+        let is_inf = self.s.m.cmp(c, pred::EQ, magnitude, float_inf);
+        let value = self.s.m.select(c, is_inf, infinity, value);
+        let negative = self.s.m.cmp(c, pred::SLT, x, zero);
+        let value = self.s.m.select(c, negative, zero, value);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, magnitude, float_inf);
+        let nan = self.s.m.i32((31 << m) | (1 << (m - 1)));
+        self.s.m.select(c, is_nan, nan, value)
     }
 
     fn paged_dynamic_format(
@@ -860,6 +1043,146 @@ mod tests {
             bytes,
             0x3100_0fac | (56 << 12),
         ]
+    }
+
+    #[test]
+    fn warp_dynamic_typed_stores_match_legacy() {
+        compare_dynamic_typed_stores(false);
+    }
+
+    #[test]
+    fn warp_dynamic_d16_stores_match_legacy() {
+        let previous = super::super::TEST_HALF_VIEWS.replace(Some(true));
+        let result = std::panic::catch_unwind(|| compare_dynamic_typed_stores(true));
+        super::super::TEST_HALF_VIEWS.set(previous);
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    fn compare_dynamic_typed_stores(d16: bool) {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        let _gpu = crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(true).expect("WARP with shader model 6.6");
+        let inputs = if d16 { [
+            [0; 4],
+            [0x8000_0000, 0xbc00_3c00, 0, 0],
+            [0x7c00_fc00, 0x7e35_7c01, 0, 0],
+            [0xffff_8000, 0x0001_7fff, 0, 0],
+            [0x00ff_01ff, 0xf3ff_03ff, 0, 0],
+            [0x3c00_3800, 0xcc00_c000, 0, 0],
+            [0x0102_0304, 0x0506_0708, 0, 0],
+            [0x1000_2000, 0x3000_4000, 0, 0],
+            [42; 4],
+        ] } else { [
+            [0; 4],
+            [0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000],
+            [0x3b00_8080, 0xbb00_8080, 0x3f00_0080, 0xbf00_0080],
+            [0x3f81_0000, 0x3f81_0001, 0x3f82_0000, 0x3f86_0000],
+            [0x3800_0000, 0x3500_0000, 0x3eaa_aaab, 0x449a_5214],
+            [0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x8000_0000],
+            [1, 255, 0xffff, 0xffff_ffff],
+            [1, 32767, 32768, 0x8000_0000],
+            [42; 4], // out of bounds
+        ] };
+        let mut words = vec![0xbe89_0380, 0xf408_0004, 0xfa00_0000]; // s9 = 0, load s[0:3]
+        for (i, input) in inputs.iter().enumerate() {
+            words.extend([0x7e00_02ff, i as u32]); // v0 = index
+            for (k, &value) in input.iter().enumerate() {
+                words.extend([0x7e00_02ff | (k as u32 + 1) << 17, value]);
+            }
+            let mut store = mubuf(if d16 { 0x87 } else { 7 }, 1, 0, 0, false);
+            store[0] |= 1 << 13; // idxen
+            words.extend(store);
+        }
+        words.push(S_ENDPGM);
+        let used = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 8,
+            slot: 0,
+        };
+        let make = |paged| {
+            test_shader(with_shader_pages(paged, || {
+                lower_compute(&words, vec![root(RootType::Table, 8, 0)], vec![used], false, false)
+            }).unwrap(), paged)
+        };
+        let legacy = make(false);
+        let paged = make(true);
+        let (legacy_root, legacy_pso) = host.compute_pipeline(&legacy).unwrap();
+        let (paged_root, paged_pso) = host.compute_pipeline(&paged).unwrap();
+        const PAGE: usize = 0x1_0000 / 4;
+        let mut table = vec![0; PAGE];
+        table[1] = (1 << 27) | 2;
+        table[2] = 1 << 27;
+        table[3] = (1 << 27) | 1;
+
+        let records = inputs.len() as u32 - 1;
+        let mut mismatches = Vec::new();
+        for &(dxgi, gfx10) in super::DXGI_TO_GFX10_BUFFER_FORMAT {
+            let alias = match (d16, dxgi) {
+                (false, _) => dxgi as i32,
+                (true, 10 | 12 | 14) => 12,
+                (true, 34 | 36 | 38) => 36,
+                (true, 54 | 57 | 59) => 57,
+                (true, 25 | 30 | 50 | 62) => dxgi as i32,
+                (true, _) => continue,
+            };
+            let format = DXGI_FORMAT(alias);
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+            // SAFETY: the query points to the correctly sized output structure.
+            unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32) }.unwrap();
+            if !support.Support1.contains(D3D12_FORMAT_SUPPORT1_BUFFER)
+                || !support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+            {
+                eprintln!("WARP has no typed buffer store support for DXGI {dxgi}");
+                continue;
+            }
+            let (bits, _) = super::buffer_format(gfx10).unwrap();
+            let width = bits.iter().sum::<u32>() / 8;
+            let expected = host.dispatch(&legacy_root, &legacy_pso, &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; legacy.user_data_dwords() as usize]))],
+                views: &[View::TypedUav(format, records, width)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            let mut section = vec![0; 3 * PAGE];
+            let address = 0x1_fffc_u64;
+            let start = 3 * PAGE - 1;
+            let mut v = descriptor(address, records);
+            v[1] |= width << 16;
+            v[3] = 0x1100_0fac | u32::from(gfx10) << 12;
+            section[PAGE + 4..PAGE + 8].copy_from_slice(&v);
+            let mut constants = vec![0; paged.user_data_dwords() as usize];
+            for u in &paged.user_data {
+                if u.root == RootType::Other(crate::emit::USER_HEAP_ADDRESS) {
+                    constants[u.index as usize] = 0x30000;
+                }
+            }
+            let actual = host.dispatch(&paged_root, &paged_pso, &Dispatch {
+                roots: vec![(0, Root::Constants(constants)), (1, Root::Constants(vec![0]))],
+                views: &[
+                    View::Buffer { data: &[1], stride: Stride::Raw },
+                    View::Buffer { data: &table, stride: Stride::Raw },
+                    View::RawUavData(&section),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            let size = (records * width).div_ceil(4) as usize;
+            let out: Vec<_> = actual[0][start..].iter().chain(&actual[0][..size]).take(size).copied().collect();
+            if out != expected[0] {
+                mismatches.push((dxgi, gfx10, out, expected[0].clone()));
+            }
+            assert_eq!(actual[0][size - 1], 0, "OOB write for DXGI {dxgi}");
+        }
+        assert!(mismatches.is_empty(), "typed-store differences (DXGI, GFX10, paged, legacy): {mismatches:x?}");
     }
 
     #[test]

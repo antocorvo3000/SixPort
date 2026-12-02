@@ -410,6 +410,21 @@ pub(crate) fn note_legacy_bind() {
     BINDS[1].fetch_add(1, Relaxed);
 }
 
+static BUFFER_FORMATS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+
+fn buffer_format_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_FORMAT_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// Count authored buffer V#s by unified GFX10 FORMAT, including code zero
+/// for a typed view with no GFX10 equivalent. Other views have a zero word.
+pub(crate) fn note_buffer_format(meta: u32) {
+    if meta != 0 && buffer_format_census() {
+        BUFFER_FORMATS[(meta >> 12 & 0x7f) as usize].fetch_add(1, Relaxed);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 #[doc(hidden)]
 pub fn bind_counts_for_test() -> [u64; 2] {
@@ -468,6 +483,17 @@ pub(crate) fn skip_buffer(writes: bool) {
 
 pub(crate) fn frame(frame: u64, mapping_ns: u64) {
     if enabled() {
+        if buffer_format_census() {
+            let formats: Vec<_> = BUFFER_FORMATS.iter().enumerate()
+                .filter_map(|(format, count)| {
+                    let count = count.swap(0, Relaxed);
+                    (count != 0).then_some((format, count))
+                })
+                .collect();
+            if !formats.is_empty() {
+                tracing::info!(frame, ?formats, "shader page buffer descriptor formats");
+            }
+        }
         let stats = std::mem::take(&mut *lock(&STATS));
         // The skipped operation has no elapsed time. Estimate its cost
         // from the mean cost per operation actually observed so far.
