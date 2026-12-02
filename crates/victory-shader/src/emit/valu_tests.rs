@@ -225,6 +225,7 @@ fn lower_words(words: Vec<u32>, threads: u32, lds_bytes: u32, rsrc2: u32) -> Hos
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
     };
@@ -245,13 +246,6 @@ fn lower_words(words: Vec<u32>, threads: u32, lds_bytes: u32, rsrc2: u32) -> Hos
 /// WARP can end the test process with an access violation. Other GPU test
 /// modules take this lock too.
 pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Whether the tests that compare the graphics card with WARP must find
-/// both: not with `VICTORY_TESTS_NO_CARD` (a machine without a graphics card,
-/// whose software adapter may lack shader model 6.6).
-pub(super) fn card_required() -> bool {
-    std::env::var_os("VICTORY_TESTS_NO_CARD").is_none()
-}
 
 /// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
 /// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
@@ -474,9 +468,7 @@ fn normalized_first_bit_matches_on_gpu_and_warp() {
                 assert_eq!(value, expected, "{label}, format {format}, code {code}, enabled {enabled}");
                 dispatches += 1;
             });
-            if card_required() {
-                assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
-            }
+            assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
         }
         assert!(totals[0] > totals[1], "format {format}, {totals:?}");
     }
@@ -1838,6 +1830,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
     };
@@ -2045,6 +2038,7 @@ pub(super) fn glc_heap_uav_loads_stores_and_atomics_execute_on_gpu() {
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: lowered.half_views,
     };
@@ -2109,7 +2103,7 @@ pub(super) fn glc_heap_uav_loads_stores_and_atomics_execute_on_gpu() {
         ran += 1;
     }
     assert!(
-        ran == 2 || !card_required(),
+        ran == 2,
         "expected both hardware GPU and WARP to run, got {ran}"
     );
 }
@@ -2214,6 +2208,7 @@ fn build_tables_cs(
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
     }
@@ -2608,9 +2603,7 @@ fn dynamic_cbv_rows_match_dword_loads_on_gpu_and_warp() {
                 let cbv = super::census::KINDS.iter().position(|&k| k == "cbuffer_load").unwrap();
                 rows.push(counts.counts[cbv]);
                 let results = run_tables_any(&shader, &views, vec![]);
-                if card_required() {
-                    assert_eq!(results.len(), 2, "hardware and WARP are required");
-                }
+                assert_eq!(results.len(), 2, "hardware and WARP are required");
                 for (label, words) in results {
                     assert_eq!(
                         words[0], expected,
@@ -2660,9 +2653,7 @@ fn covered_exec_write_matches_on_gpu_and_warp() {
             assert_eq!(output, if input[0] == 0 { 33 } else { 11 }, "{label}, {input:?}");
             dispatches += 1;
         });
-        if card_required() {
-            assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
-        }
+        assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
     }
     assert!(selections[0] > selections[1], "{selections:?}");
 }
@@ -3158,6 +3149,7 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
         half_views: lowered.half_views,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut dxil = shader.dxil.clone();
@@ -3438,6 +3430,7 @@ fn a_format_load_read_as_halves_loads_the_integer() {
             half_views: l.half_views,
             written_root_uavs: l.written_root_uavs,
             writes_guest_memory: l.writes_guest_memory,
+            paged: false,
         }
     };
     // v1 = first[v0] (one channel).
@@ -3774,6 +3767,7 @@ fn exact_lower_ds_swizzle_mbcnt_and_same_op_parity_on_gpu_and_warp() {
                     root_uavs: lowered.root_uavs,
                     written_root_uavs: lowered.written_root_uavs,
                     writes_guest_memory: lowered.writes_guest_memory,
+                    paged: false,
                     root_indexed_views: res.root_indexed_views,
                     half_views: lowered.half_views,
                 };
@@ -3859,7 +3853,7 @@ fn exact_lower_ds_swizzle_mbcnt_and_same_op_parity_on_gpu_and_warp() {
             assert_eq!(actual, expected, "{label} wave64={wave64}: EXACT_LOWER parity mismatch");
             ran += 1;
         }
-        assert!(ran > 0 || !card_required(), "no SM 6.6 device available");
+        assert!(ran > 0, "no SM 6.6 device available");
         }
     }
 
@@ -4089,6 +4083,7 @@ fn dead_lds_barriers_drops_unused_slots_and_preserves_cross_wave_parity_on_gpu_a
                     root_uavs: lowered.root_uavs,
                     written_root_uavs: lowered.written_root_uavs,
                     writes_guest_memory: lowered.writes_guest_memory,
+                    paged: false,
                     root_indexed_views: res.root_indexed_views,
                     half_views: lowered.half_views,
                 };
@@ -4157,7 +4152,7 @@ fn dead_lds_barriers_drops_unused_slots_and_preserves_cross_wave_parity_on_gpu_a
             ran_64 += 1;
         }
     }
-    assert!((ran_32 > 0 && ran_64 > 0) || !card_required());
+    assert!(ran_32 > 0 && ran_64 > 0);
 }
 
 #[test]
@@ -4271,6 +4266,7 @@ fn readonly_loads_dedups_srv_texture_across_uav_store_on_gpu_and_warp() {
                         root_uavs: lowered.root_uavs,
                         written_root_uavs: lowered.written_root_uavs,
                         writes_guest_memory: lowered.writes_guest_memory,
+                        paged: false,
                         root_indexed_views: Vec::new(),
                         half_views: lowered.half_views,
                     };

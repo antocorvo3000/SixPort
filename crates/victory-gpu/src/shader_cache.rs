@@ -388,6 +388,9 @@ fn encode_body(out: &mut Vec<u8>, s: &HostShader) {
         word(out, u32::from(slot));
         word(out, dword);
     }
+    if s.paged {
+        out.extend_from_slice(b"PAGE");
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -478,7 +481,8 @@ fn decode_body(r: &mut Reader<'_>) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
+    let paged = r.0 == b"PAGE";
+    (paged || r.0.is_empty()).then_some(HostShader {
         stage,
         dxil,
         user_data,
@@ -489,6 +493,7 @@ fn decode_body(r: &mut Reader<'_>) -> Option<HostShader> {
         root_uavs,
         written_root_uavs,
         writes_guest_memory,
+        paged,
         root_indexed_views,
         half_views,
     })
@@ -520,6 +525,7 @@ mod tests {
             root_uavs: vec![1],
             written_root_uavs: vec![1],
             writes_guest_memory: true,
+            paged: false,
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,

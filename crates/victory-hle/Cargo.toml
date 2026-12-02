@@ -46,6 +46,8 @@ windows-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+victory-core.workspace = true
+victory-shader.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).

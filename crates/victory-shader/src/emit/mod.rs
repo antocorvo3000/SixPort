@@ -99,6 +99,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
+mod pages_scalar_tests;
+#[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
@@ -113,13 +115,52 @@ pub use sampler::StaticSampler;
 pub use lower::{set_host_max_wave, set_host_pixel_wave};
 pub use rect::{rect_list_gs, right_angle};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, PAGES_BASE_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
-    USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER,
+    USER_GROUP_BASE, USER_HEAP_ADDRESS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_TITLE_TABLE_OFFSET, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, VIEW_INTEGER,
     VIEW_SIGNED, VIEW_STRIDE_BITS, constants_raw, d16_int_views_on, set_view_heap_limit,
     view_heap_limit,
 };
 pub use lower::table_strides_on;
+
+thread_local! {
+    static SHADER_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether translation can emit shaders that use the shared page table.
+pub fn shader_pages_enabled() -> bool {
+    std::env::var_os("VICTORY_SHADER_PAGES").is_some_and(|v| v == "1")
+        && std::env::var_os("VICTORY_PAGE_LOTS").is_some_and(|v| v == "1")
+}
+
+static SHADER_PAGES_ATOMIC64: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records the host device's AtomicInt64OnDescriptorHeapResourceSupported bit.
+pub fn set_shader_pages_atomic64(supported: bool) {
+    SHADER_PAGES_ATOMIC64.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn shader_pages_atomic64() -> bool {
+    SHADER_PAGES_ATOMIC64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn shader_pages() -> bool {
+    SHADER_PAGES.get()
+}
+
+pub(crate) fn with_shader_pages<T>(paged: bool, work: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHADER_PAGES.set(self.0);
+        }
+    }
+    let _reset = Reset(SHADER_PAGES.replace(paged));
+    work()
+}
 
 /// Optional diagnostic for ray traversal kernels. Eight u32s follow the
 /// normal page fault entries in [`SLOT_FAULTS`].
@@ -353,6 +394,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_mesh_exchange_on()) << 10)
         | (u16::from(opt_mesh_counts_on()) << 11);
     out.extend_from_slice(&opt_flags.to_le_bytes());
+    if shader_pages_enabled() {
+        out.push(u8::from(shader_pages_atomic64()));
+    }
     out
 }
 
@@ -394,6 +438,8 @@ fn skip_in_versioned_switches(name: &str) -> bool {
             | "VICTORY_RAYS"
             | "VICTORY_PORT_CBV"
             | "VICTORY_MESH_EXCHANGE_SLOTS"
+            | "VICTORY_SHADER_PAGES"
+            | "VICTORY_PAGE_LOTS"
     )
 }
 
@@ -457,7 +503,11 @@ pub fn versioned_translation_fingerprint() -> Vec<u8> {
 
         | (u32::from(opt_mesh_uniform_on()) << 12)
         | (u32::from(opt_mesh_exchange_on()) << 13)
-        | (u32::from(opt_mesh_counts_on()) << 14);
+        | (u32::from(opt_mesh_counts_on()) << 14)
+        | (u32::from(shader_pages_enabled()) << 15)
+        | (u32::from(shader_pages_enabled() && shader_pages_atomic64()) << 16)
+        // Paged table reads use a separate word for the title's table offset.
+        | (u32::from(shader_pages_enabled()) << 17);
     build_versioned_fingerprint(
         crate::TRANSLATOR_VERSION,
         env!("VICTORY_SHADER_SWITCHES"),
@@ -758,6 +808,8 @@ pub struct HostShader {
     pub written_root_uavs: Vec<u8>,
     /// A translated store or atomic can write through the guest page directory.
     pub writes_guest_memory: bool,
+    /// The shader can run using the shared title page table for its buffers.
+    pub paged: bool,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
     /// Table descriptors (root parameter, dword offset in the table) whose
@@ -814,6 +866,30 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_refusal(container).0
+}
+
+/// Translates as [`translate`], returning both the translation result and any
+/// paged-mode refusal reason when `shader_pages_enabled()` fell back to
+/// [`translate_legacy`].
+pub fn translate_with_refusal(
+    container: &[u8],
+) -> (Result<HostShader, ShaderError>, Option<ShaderError>) {
+    if shader_pages_enabled() {
+        match with_shader_pages(true, || translate_mode(container)) {
+            Ok(shader) => return (Ok(shader), None),
+            Err(why) => return (translate_legacy(container), Some(why)),
+        }
+    }
+    (translate_legacy(container), None)
+}
+
+/// Translates with the host's mirrored buffer bindings.
+pub fn translate_legacy(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_shader_pages(false, || translate_mode(container))
+}
+
+fn translate_mode(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1243,6 +1319,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         written_root_uavs: l.written_root_uavs,
         writes_guest_memory: l.writes_guest_memory,
+        paged: shader_pages(),
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
     };
@@ -1635,6 +1712,7 @@ mod tests {
             root_uavs: Vec::new(),
             written_root_uavs: Vec::new(),
             writes_guest_memory: false,
+            paged: false,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
         };
@@ -1650,6 +1728,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 written_root_uavs: Vec::new(),
                 writes_guest_memory: false,
+                paged: false,
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
             })
@@ -2141,6 +2220,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 written_root_uavs: l.written_root_uavs,
                 writes_guest_memory: l.writes_guest_memory,
+                paged: false,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
             };
@@ -2776,6 +2856,7 @@ mod port_cbv_tests {
                     root_uavs: l.root_uavs.clone(),
                     written_root_uavs: l.written_root_uavs.clone(),
                     writes_guest_memory: l.writes_guest_memory,
+                    paged: false,
                     root_indexed_views: Vec::new(),
                     half_views: l.half_views.clone(),
                 };

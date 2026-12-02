@@ -98,6 +98,7 @@ enum Prepared {
 }
 
 pub(super) fn scatter(requested: &[(usize, usize)], threads: usize) -> bool {
+    let _pages = victory_gpu::pages::mapping();
     grouped(
         requested.len(),
         threads,
@@ -159,6 +160,7 @@ fn in_low_reservation(at: usize) -> bool {
 }
 
 pub(super) fn repeat(to: u64, from: u64, count: u32, threads: usize) -> bool {
+    let _pages = victory_gpu::pages::mapping();
     let (to, from) = (to as usize, from as usize);
     let serial = |i| map_alias_with_threads((to + i * PAGE) as u64, from as u64, PAGE as u64, 1);
     let count = count as usize;

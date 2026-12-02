@@ -143,6 +143,7 @@ fn lowered_for_dispatch(
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: res.root_indexed_views,
         half_views: lowered.half_views,
     })
@@ -1139,7 +1140,7 @@ fn draw_diff_card_and_warp(
             }
         }
     }
-    assert!(ran_any || !super::valu_tests::card_required(), "neither card nor WARP SM 6.6 device available");
+    assert!(ran_any, "neither card nor WARP SM 6.6 device available");
     reference
 }
 
@@ -1367,13 +1368,9 @@ fn opt_mesh_exchange_diff_matches_card_and_warp() {
         });
         assert!(opt_b < base_b, "guarded={guarded}: base_b={base_b}, opt_b={opt_b}");
         let ps = simple_copy_ps();
-        let Some(img) =
+        let img =
             draw_diff_card_and_warp(&[("base", &base), ("opt_exchange", &opt)], &ps, 1, !guarded)
-        else {
-            // No device that draws mesh shaders (a machine without a card).
-            assert!(!super::valu_tests::card_required(), "no device drew the mesh programs");
-            continue;
-        };
+                .unwrap();
         assert_eq!(img[0][0], if guarded { 174.0 } else { 220.0 });
     }
 }

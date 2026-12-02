@@ -12,6 +12,8 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// One root constant at `b0` in this space, appended after the title bindings.
+pub const PAGES_BASE_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -106,6 +108,22 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// parts, each with the groups before it here. Asked for by compute programs
 /// that are told the x number alone (the one-dimensional ones).
 pub const USER_GROUP_BASE: u32 = 0x104;
+/// Shader page tables: `RootType::Other` code of a user-data dword the host
+/// sets: the low 32 bits of the title address of the bound view heap's first
+/// slot; [`USER_HEAP_ADDRESS`] + 1: its bits from 32 up. A paged program
+/// reads table and heap descriptors at that address plus the table's offset
+/// (its user-data dword), through the page table.
+pub const USER_HEAP_ADDRESS: u32 = 0x107;
+/// Shader page tables: `RootType::Other` code of a user-data dword the host
+/// sets: the low 32 bits of the title address the title set for the root
+/// view (CBV, SRV or UAV) of root parameter `slot`; [`USER_ROOT_ADDRESS`] + 1:
+/// its bits from 32 up. A paged program holds them where the console holds
+/// the root view's address, in the user SGPRs.
+pub const USER_ROOT_ADDRESS: u32 = 0x109;
+
+/// Byte offset of a title root table in its title heap, even if the host
+/// puts its texture descriptors in a different part of the host heap.
+pub const USER_TITLE_TABLE_OFFSET: u32 = 0x10B;
 /// Actual X thread count of a one-dimensional partial dispatch. Zero
 /// keeps all threads of every dispatched group active. The metadata's
 /// `dword` holds the group's X width, `index` the host binding.
@@ -243,6 +261,8 @@ pub(crate) struct Shader {
     pub root_uavs_shared: bool,
     /// A translated store or atomic can write through the guest page directory.
     pub writes_guest_memory: bool,
+    /// Heap base and the two page-table SRVs, loaded once in the entry block.
+    pub page_tables: Option<(V, V, V)>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -354,6 +374,7 @@ impl Shader {
             written_root_uavs: Vec::new(),
             root_uavs_shared: false,
             writes_guest_memory: false,
+            page_tables: None,
             flags: 0,
             nonuniform_handles: 0,
             view_index: std::collections::HashMap::new(),
@@ -589,6 +610,18 @@ impl Shader {
         } else {
             index
         };
+        self.direct_heap_handle(block, index, sampler, nonuniform, props)
+    }
+
+    /// Host-reserved descriptors have already been assigned a valid heap index.
+    pub fn direct_heap_handle(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+    ) -> V {
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -611,6 +644,44 @@ impl Shader {
             self.view_index.insert(h, index);
         }
         h
+    }
+
+    pub fn page_tables(&mut self) -> (V, V, V) {
+        if let Some(tables) = self.page_tables {
+            return tables;
+        }
+        let b = self.entry;
+        let zero = self.m.i32(0);
+        let space = self.m.i32(PAGES_BASE_SPACE);
+        let cbv = self.m.i8(2);
+        let bind = self.m.aggregate(self.t.bind, &[zero, zero, space, cbv]);
+        let uniform = self.m.bool(false);
+        let handle = self.op(
+            b,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, zero, uniform],
+        );
+        let handle = self.annotate(b, handle, 13, 4);
+        let row = self.op(
+            b,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.t.cbuf_ret,
+            59,
+            &[handle, zero],
+        );
+        let base = self.m.extract(b, row, 0);
+        let one = self.m.i32(1);
+        let next = self.m.bin(b, super::bitcode::Bin::Add, base, one);
+        let dir = self.direct_heap_handle(b, base, false, false, (11, 0));
+        let entries = self.direct_heap_handle(b, next, false, false, (11, 0));
+        self.m.set_page_table_handles(dir, entries);
+        let tables = (base, dir, entries);
+        self.page_tables = Some(tables);
+        tables
     }
 
     /// The finished container.
@@ -660,6 +731,7 @@ impl Shader {
             s.m.md_value(c)
         };
         if self.user_data > 0
+            || self.page_tables.is_some()
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
@@ -711,6 +783,25 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            if self.page_tables.is_some() {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, PAGES_BASE_SPACE)),
+                    Some(i32c(&mut self, 0)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 4)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: PAGES_BASE_SPACE,
+                    register: 0,
                     dxil_kind: 13,
                 });
             }

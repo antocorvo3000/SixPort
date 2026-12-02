@@ -914,6 +914,18 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        if victory_shader::emit::shader_pages_enabled() {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+            let supported = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS11,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_ok()
+                && options.AtomicInt64OnDescriptorHeapResourceSupported.as_bool();
+            victory_shader::emit::set_shader_pages_atomic64(supported);
+        }
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1593,6 +1605,8 @@ pub(crate) struct HostList {
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Which backing the title's buffer commands on this host list use.
+    memory_path: std::sync::atomic::AtomicU8,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -1666,6 +1680,24 @@ pub(crate) struct HostList {
     /// Host resources written through unordered access on this list since
     /// the last wait covering them, plus per-buffer write epochs for batching.
     uav_writes: Mutex<UavWrites>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryPath {
+    Unset,
+    Legacy,
+    Paged,
+    PagedWrite,
+}
+
+impl MemoryPath {
+    pub(crate) fn paged(self) -> bool {
+        matches!(self, Self::Paged | Self::PagedWrite)
+    }
+
+    pub(crate) fn conflicts(self, next: Self) -> bool {
+        self != Self::Unset && self.paged() != next.paged()
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4377,6 +4409,8 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 static RELAY_COPY_FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Fences and labels published before a later flight in the same landing was copied back.
 static EARLY_FENCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Paged stores whose effects have not been published to the CPU watchers.
+static PAGED_WRITERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged
 /// from the slots their flights fetched them to, their bytes, landings that
@@ -4668,6 +4702,7 @@ mod relay_tests {
 
     fn bare(number: u64, placed: Option<(usize, usize)>) -> super::Flight {
         super::Flight {
+            paged_writes: None,
             number,
             fence: number,
             lists: Vec::new(),
@@ -4836,6 +4871,7 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Title memory in place its shaders may write.
     placed: Vec<PlacedWrite>,
+    paged_writes: Option<crate::pages::Snapshot>,
     /// Pooled preludes used when a `HostList` ran more than once in `runs`.
     extra_preludes: Vec<ExtraPrelude>,
 }
@@ -4855,8 +4891,18 @@ struct Flight {
     own: Option<card_steps::Taken>,
     /// Title memory in place its shaders may write.
     placed: Vec<PlacedWrite>,
+    paged_writes: Option<crate::pages::Snapshot>,
     #[allow(dead_code)] // Held for its `Drop`, which returns extra preludes to the pool on landing.
     extra_preludes: Vec<ExtraPrelude>,
+}
+
+impl Flight {
+    fn publish_paged_writes(&self) {
+        if let Some(pages) = &self.paged_writes {
+            pages.publish_writes();
+            PAGED_WRITERS.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 fn writeback_owners<'a>(mut flights: impl Iterator<Item = &'a Flight>) -> crate::writeback::Owners {
@@ -4991,6 +5037,23 @@ fn flying() -> bool {
     let line = line();
     // (With the relay: also while flights are being landed.)
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+}
+
+fn page_dependencies(runs: &[&HostList], paged: bool) -> bool {
+    if PAGED_WRITERS.load(Ordering::Acquire) != 0
+        && (!paged || runs.iter().any(|l| l.has_page_consumers()))
+    {
+        return true;
+    }
+    if !paged {
+        return false;
+    }
+    let line = line();
+    line.settling || line.line.iter().any(|item| match item {
+        Late::Run(flight) => has_host_writeback(flight),
+        Late::Write(..) => true,
+        Late::Signal(..) => false,
+    })
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -6254,6 +6317,9 @@ pub(crate) fn settle_for_fence() {
 pub(crate) fn try_texture_snapshot(memory: *const u8, bytes: &mut [u8]) -> bool {
     let Some(host) = host() else { return false };
     let Ok(_submitted) = host.submitted.try_lock() else { return false };
+    if PAGED_WRITERS.load(Ordering::Acquire) != 0 {
+        return false;
+    }
     let start = memory as usize;
     let Some(end) = start.checked_add(bytes.len()) else { return false };
     let flights = line();
@@ -6454,6 +6520,10 @@ fn publish_each_on() -> bool {
 /// or placed shader writes into title memory. A label for that flight has to
 /// wait for those bytes.
 fn guards_title_bytes(flight: &Flight) -> bool {
+    flight.paged_writes.is_some() || has_host_writeback(flight)
+}
+
+fn has_host_writeback(flight: &Flight) -> bool {
     if flight.own.is_some() || flight.card.is_some() || !flight.back.is_empty() || !flight.placed.is_empty() {
         return true;
     }
@@ -6471,7 +6541,7 @@ fn write_overlaps_later(at: usize, bytes: usize, later: &[Late]) -> bool {
         let Late::Run(flight) = item else {
             continue;
         };
-        if flight.own.is_some() || flight.card.is_some() {
+        if flight.paged_writes.is_some() || flight.own.is_some() || flight.card.is_some() {
             return true;
         }
         if flight.order.iter().any(|&i| {
@@ -6636,6 +6706,7 @@ fn relay_worker() {
 /// `Shadow::relay_merge`, which does not write the copy, and the ranges
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared], owners: &crate::writeback::Owners) {
+    let _pages = crate::pages::Work::CopyBack.measure_units(back.len() as u64);
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -7811,6 +7882,7 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared], owners: &crate::writeback::Owners) {
+    let _pages = crate::pages::Work::CopyBack.measure_units(back.len() as u64);
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
@@ -8024,6 +8096,7 @@ impl Host {
             )?;
             let prelude = prelude_pool::Slot::new(self);
             Ok(HostList {
+                memory_path: std::sync::atomic::AtomicU8::new(MemoryPath::Unset as u8),
                 allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -9950,6 +10023,7 @@ impl Host {
         fetch: &mut Option<RelayFetch>,
         owners: &crate::writeback::Owners,
     ) {
+        let _pages = crate::pages::Work::CopyBack.measure_units(plans.iter().map(|plan| plan.ranges.len() as u64).sum());
         if inflight_fetch() {
             let landed = self.relay_card_inflight(plans, owners);
             inflight_tickets_landed(plans);
@@ -10439,6 +10513,7 @@ impl Host {
             match item {
                 Late::Run(flight) => {
                     last = flight.number;
+                    flight.publish_paged_writes();
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -10513,6 +10588,7 @@ impl Host {
                 Late::Run(flight) => {
                     flights += 1;
                     last = flight.number;
+                    flight.publish_paged_writes();
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -10568,6 +10644,7 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
+        let _pages = crate::pages::Work::CopyBack.measure_units(plan.ranges.len() as u64);
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
@@ -10716,9 +10793,61 @@ impl Host {
     }
 
     pub(crate) fn execute_ring(&self, runs: &[&HostList], ring: Option<crate::queue::Ring>) {
+        self.execute_ring_mapped(runs, ring, &crate::pages::Snapshot::default());
+    }
+
+    pub(crate) fn execute_ring_mapped(
+        &self,
+        runs: &[&HostList],
+        ring: Option<crate::queue::Ring>,
+        pages: &crate::pages::Snapshot,
+    ) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, ring);
+        if crate::pages::enabled() && runs.iter().any(|l| l.memory_path().paged()) {
+            self.execute_page_runs(runs, &[], ring, pages);
+        } else {
+            let _ = self.submit(runs, &[], false, ring, pages);
+        }
+    }
+
+    fn execute_page_runs(
+        &self,
+        runs: &[&HostList],
+        parts: &[usize],
+        ring: Option<crate::queue::Ring>,
+        pages: &crate::pages::Snapshot,
+    ) {
+        let mut start = 0;
+        let mut paged = runs.first().is_some_and(|l| l.memory_path().paged());
+        let mut wrote = false;
+        for (i, list) in runs.iter().enumerate() {
+            let path = list.memory_path();
+            if i > start && (path.paged() != paged || parts.contains(&i) || (wrote && list.has_page_consumers())) {
+                let _ = self.submit(&runs[start..i], &[], false, ring, pages);
+                start = i;
+                wrote = false;
+                paged = path.paged();
+            }
+            wrote |= path == MemoryPath::PagedWrite;
+        }
+        if start < runs.len() {
+            let _ = self.submit(&runs[start..], &[], false, ring, pages);
+        }
+    }
+
+    fn needs_page_split(runs: &[&HostList]) -> bool {
+        let Some(first) = runs.first() else { return false };
+        let paged = first.memory_path().paged();
+        let mut wrote = false;
+        for list in runs {
+            let path = list.memory_path();
+            if path.paged() != paged || (wrote && list.has_page_consumers()) {
+                return true;
+            }
+            wrote |= path == MemoryPath::PagedWrite;
+        }
+        false
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -10735,6 +10864,7 @@ impl Host {
         mut order: Vec<usize>,
         parts: &[usize],
         ring: Option<crate::queue::Ring>,
+        pages: &crate::pages::Snapshot,
     ) {
         // Textures uploaded ahead (`crate::heap_worker`): their lists run
         // before the title's, in the first part.
@@ -10756,7 +10886,15 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, ring)
+            if crate::pages::enabled()
+                && runs.iter().any(|l| l.memory_path().paged())
+                && Self::needs_page_split(&runs)
+            {
+                self.execute_page_runs(&runs, parts, ring, pages);
+                crate::list::recycle(lists, &order);
+                return;
+            }
+            self.submit(&runs, parts, true, ring, pages)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -10781,6 +10919,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 placed: sent.placed,
+                paged_writes: sent.paged_writes,
                 own: sent.own,
                 extra_preludes: sent.extra_preludes,
             }));
@@ -10815,7 +10954,7 @@ impl Host {
 
     #[cfg(test)]
     fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        self.execute_ring_parts(lists, order, parts, None);
+        self.execute_ring_parts(lists, order, parts, None, &crate::pages::Snapshot::default());
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -10825,7 +10964,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, None) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, None, &crate::pages::Snapshot::default()) else {
             return 0;
         };
         let number = sent.number;
@@ -10846,6 +10985,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 placed: sent.placed,
+                paged_writes: sent.paged_writes,
                 own: sent.own,
                 extra_preludes: sent.extra_preludes,
             }));
@@ -11298,6 +11438,7 @@ impl Host {
                 match item {
                     Late::Run(flight) => {
                         last = flight.number;
+                        flight.publish_paged_writes();
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -11349,6 +11490,7 @@ impl Host {
         parts: &[usize],
         late: bool,
         ring: Option<crate::queue::Ring>,
+        pages: &crate::pages::Snapshot,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         use crate::record_timing::{self as timing, Stage};
         let entered = timing::start();
@@ -11359,6 +11501,8 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let paged = crate::pages::enabled() && runs.iter().any(|l| l.memory_path().paged());
+        let paged_writes = paged && runs.iter().any(|l| l.memory_path() == MemoryPath::PagedWrite);
         timing::add_since(Stage::SubmitLock, entered);
         crate::vram_pages::catch_up(self);
         let was_working = working(true);
@@ -11373,6 +11517,9 @@ impl Host {
         // ([`card_steps`]); what is left waits as before.
         {
             let _dependencies = timing::Scope::begin(Stage::SubmitDependencies);
+            if late && crate::pages::enabled() && page_dependencies(runs, paged) {
+                self.settle(&mut submitted, WHY_READ);
+            }
             if late && stale_upload::pending_alias_use(runs) {
                 self.settle(&mut submitted, WHY_READ);
             }
@@ -11403,6 +11550,10 @@ impl Host {
         }
         if late {
             self.flush_cold_for_runs(&mut submitted, runs, own.as_ref());
+        }
+        if paged {
+            // A GPU page load cannot fault on a pending legacy copy-back.
+            crate::copyback::flush_all(crate::copyback::AccessReason::Preparing);
         }
         timing::add_since(Stage::SubmitDependencies, dependencies_began);
         // That list runs first, and is one of the submission's from here on.
@@ -11961,6 +12112,11 @@ impl Host {
             }
         });
         let post_rehash = card.as_mut().and_then(|c| c.post_rehash.take());
+        if !runs.is_empty()
+            && let Err(e) = crate::pages::prepare_submission(self, pages)
+        {
+            fail(format_args!("could not prepare shader page tables: {e}"));
+        }
         if late {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             if let (Some(own), Some(card)) = (&own, &card) {
@@ -12062,8 +12218,12 @@ impl Host {
                 own,
                 writes,
                 placed,
+                paged_writes: paged_writes.then(|| pages.clone()),
                 extra_preludes,
             };
+            if sent.paged_writes.is_some() {
+                PAGED_WRITERS.fetch_add(1, Ordering::Release);
+            }
             working(was_working);
             if crate::signal_wait::enabled() {
                 // SAFETY: a plain query of our submission fence, still under its lock.
@@ -12234,7 +12394,12 @@ impl Host {
         if rest {
             Batch::give_reused(batch);
         }
-        hand_back(&back, &owners);
+        if !paged || !back.is_empty() {
+            hand_back(&back, &owners);
+        }
+        if paged_writes {
+            pages.publish_writes();
+        }
         if crate::memory::ray_memory() {
             crate::writeback::published(this_submission);
         }
@@ -12858,6 +13023,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.copy_gen.fetch_add(1, Ordering::Relaxed);
         *self.deferred() = Deferred::default();
+        self.memory_path.store(MemoryPath::Unset as u8, Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.resource_states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -13404,6 +13570,35 @@ impl HostList {
     /// dispatch, argument clamp): see [`BufferStates`].
     pub(crate) fn begin_command(&self) {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).next_command();
+    }
+
+    pub(crate) fn memory_path(&self) -> MemoryPath {
+        match self.memory_path.load(Ordering::Relaxed) {
+            n if n == MemoryPath::PagedWrite as u8 => MemoryPath::PagedWrite,
+            n if n == MemoryPath::Paged as u8 => MemoryPath::Paged,
+            n if n == MemoryPath::Legacy as u8 => MemoryPath::Legacy,
+            _ => MemoryPath::Unset,
+        }
+    }
+
+    pub(crate) fn record_memory_path(&self, path: MemoryPath) {
+        self.memory_path.fetch_max(path as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn continue_after(&self, previous: &Self) {
+        self.copy_gen.store(previous.copy_gen().wrapping_add(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn sync_paged_access(&self) {
+        if matches!(self.memory_path(), MemoryPath::Unset | MemoryPath::PagedWrite) {
+            // SAFETY: a previous draw, possibly in another host list in
+            // the same ExecuteCommandLists, may have written any section UAV.
+            unsafe { self.barriers(&[global_uav_barrier()]) };
+        }
+    }
+
+    fn has_page_consumers(&self) -> bool {
+        self.deferred().copies.iter().any(|step| !matches!(step, Step::GpuWrite(..)))
     }
 
     /// Moves a host copy of title memory to `wanted` ([`BUFFER_READ`] or
@@ -20547,7 +20742,7 @@ mod card_barriers_tests {
                 l3.close();
 
                 let wait_submit = |runs: &[&HostList], parts: &[usize]| {
-                    if let Some((submitted, sent)) = host.submit(runs, parts, true, None) {
+                    if let Some((submitted, sent)) = host.submit(runs, parts, true, None, &crate::pages::Snapshot::default()) {
                         let fence_val = *submitted;
                         drop(submitted);
                         // SAFETY: `fence_val` was signaled at the end of `submit`; hold `sent` until completion.
@@ -20695,7 +20890,7 @@ mod card_barriers_tests {
                     unsafe { l4.list.CopyBufferRegion(&out_buf, 192, &sa.buffer, 0, 64) };
                     l4.close();
 
-                    if let Some((submitted, sent)) = host.submit(&[&l0, &l1, &l2, &l3, &l4], &[1, 4], true, None) {
+                    if let Some((submitted, sent)) = host.submit(&[&l0, &l1, &l2, &l3, &l4], &[1, 4], true, None, &crate::pages::Snapshot::default()) {
                         let fence_val = *submitted;
                         drop(submitted);
                         // SAFETY: `fence_val` was signaled at the end of `submit`; hold `sent` until completion.

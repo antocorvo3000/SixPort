@@ -85,6 +85,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
     };
@@ -301,6 +302,7 @@ fn lower_sampler_test(
         root_uavs: lowered.root_uavs,
         written_root_uavs: lowered.written_root_uavs,
         writes_guest_memory: lowered.writes_guest_memory,
+        paged: false,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
     };

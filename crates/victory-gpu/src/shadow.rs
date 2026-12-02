@@ -6632,6 +6632,7 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        let _pages = crate::pages::Work::Refresh.measure();
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if crate::watch::answer_lean() {
                 return self.update_free_lean(from, to);
@@ -7036,6 +7037,7 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         if refresh_copy_fast() {
             return self.copy_runs(&[(from, to)]);
         }
+        let _pages = crate::pages::Work::Copy.measure();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
@@ -7065,6 +7067,7 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
     /// Gathered [`Shadow::copy`] for one or more runs with a single baseline lock
     /// and batched `kept` / `card.dirty` bookkeeping.
     fn copy_runs(&self, runs: &[(usize, usize)]) -> usize {
+        let _pages = crate::pages::Work::Copy.measure_units(runs.len() as u64);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let card = self.card.is_some();
         let diff = copy_diff_for(copy_diff(), card)
@@ -7946,6 +7949,16 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         crate::memory::ownership_changed(start, old.map_or(len, |e| len.max(e.end - start)));
     }
     BUFFER_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// The outermost title buffer holding `address` (start, end), if any:
+/// every registered buffer starting at or before it is looked at.
+pub(crate) fn outer_extent(address: u64) -> Option<(u64, u64)> {
+    let map = buffers_read();
+    map.range(..=(address, usize::MAX))
+        .filter(|(_, e)| e.end > address)
+        .map(|(&(start, _), e)| (start, e.end))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

@@ -71,6 +71,11 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    #[cfg(windows)]
+    pub(crate) fn title_backed(&self) -> bool {
+        self.memory.is_none()
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -1140,6 +1145,16 @@ pub(crate) enum View {
 }
 
 impl View {
+    /// Whether this descriptor views a buffer, including a placed buffer.
+    /// Placed textures also use the deferred mirror path.
+    #[cfg(windows)]
+    pub(crate) fn is_buffer_view(&self) -> bool {
+        match self {
+            View::Placed(_, resource, _) => resource[0] == 1,
+            _ => self.is_buffer(),
+        }
+    }
+
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
@@ -1638,11 +1653,59 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(windows)]
+    let descriptor = (shader_pages() && !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)))
+        .then(|| {
+            let words = host::buffer_descriptor(&view).unwrap_or_default();
+            if words[3] & (0x7f << 12) == 0 && view.is_buffer_view() {
+                LEGACY_ONLY_VIEWS.store(true, std::sync::atomic::Ordering::Release);
+            }
+            words
+        });
+    // Shader pages in video memory: what the card reads, what it may write.
+    #[cfg(windows)]
+    crate::pages::vram::note_view(&view);
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
+    if let Some(words) = descriptor {
+        // SAFETY: a view slot is 32 bytes; the record takes the first 12.
+        unsafe { ((handle + 16) as *mut [u32; 4]).write_unaligned(words) };
+    }
+    #[cfg(windows)]
     mirror(handle);
+}
+
+#[cfg(windows)]
+static LEGACY_ONLY_VIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A buffer with no GFX10 descriptor can be copied by the title as raw
+/// bytes, possibly to a computed slot in another heap.
+#[cfg(windows)]
+pub(crate) fn legacy_only_views() -> bool {
+    LEGACY_ONLY_VIEWS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Shader page tables (`VICTORY_SHADER_PAGES=1`, off by default): each view
+/// slot also holds, in its last 16 bytes, the console's descriptor of the
+/// buffer it views ([`host::buffer_descriptor`]; zeros for other views), which
+/// translated shaders read from the title's memory through the page table.
+/// Titles that copy slots, by call or as bytes, carry it along.
+#[cfg(windows)]
+pub(crate) fn shader_pages() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADER_PAGES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PAGES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// A test's choice for [`shader_pages`], for its thread only.
+    static TEST_SHADER_PAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Incremented whenever [`forget`] invalidates at least one view entry,
@@ -1994,6 +2057,19 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(not(windows))]
     let _ = visible;
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn page_test_heap(address: u64, count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = Extended(
+        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        Placement { address, size: u64::from(count) * 32 },
+    );
+    let mut result = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut result), crate::object::S_OK);
+    result
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2541,6 +2617,54 @@ mod tests {
         assert_ne!(words(at), words(other.as_ptr() as u64));
     }
 
+    /// Shader page tables: a view slot's last 16 bytes hold the console's
+    /// descriptor of the buffer it views (zeros for a texture), and nothing
+    /// is written there with the switch off.
+    #[cfg(windows)]
+    #[test]
+    fn view_slots_carry_buffer_descriptors_with_shader_pages() {
+        // Format, resource level 1, bounds check: 3 by bytes, 1 by index.
+        let word3 = |format: u32, bounds: u32| 0xFAC | format << 12 | 1 << 24 | bounds << 28;
+        let null = std::ptr::null();
+        let slots = [u64::MAX; 4];
+        let at = slots.as_ptr() as u64;
+        // SAFETY: a slot of 32 bytes above.
+        let tail = || unsafe { *((at + 16) as *const [u32; 4]) };
+        let cbv = [0x2345_6780, 0x12, 768, 0];
+        TEST_SHADER_PAGES.set(Some(false));
+        create_cbv(null, &cbv, at);
+        assert_eq!(tail(), [u32::MAX; 4], "nothing past the record with the switch off");
+        TEST_SHADER_PAGES.set(Some(true));
+        create_cbv(null, &cbv, at);
+        assert_eq!(tail(), [0x2345_6780, 0x12, 768, word3(22, 3)]);
+        // A structured view of placed memory: 40 elements of 12 bytes from
+        // element 3 of a buffer at 0x7_0000_1000.
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[1] = 1; // buffer
+        desc[2] = 0x1688; // default channel mapping
+        (desc[4], desc[6], desc[7]) = (3, 40, 12);
+        (desc[10], desc[11]) = (0x1000, 7);
+        create_placed_srv(null, &resource, &desc, at);
+        let base = 0x7_0000_1000u64 + 3 * 12;
+        assert_eq!(tail(), [base as u32, 7 | 12 << 16, 40, word3(22, 1)]);
+        // The same as a raw view: bytes, no stride.
+        desc[0] = 39; // R32_TYPELESS
+        (desc[4], desc[6], desc[7], desc[8]) = (2, 64, 0, 1);
+        create_placed_srv(null, &resource, &desc, at);
+        assert_eq!(tail(), [0x1008, 7, 256, word3(22, 3)]);
+        // Typed, R8G8B8A8_UNORM: 4-byte elements, the console's 8_8_8_8_UNORM.
+        desc[0] = 28;
+        (desc[4], desc[6], desc[8]) = (1, 10, 0);
+        create_placed_srv(null, &resource, &desc, at);
+        assert_eq!(tail(), [0x1004, 7 | 4 << 16, 10, word3(56, 1)]);
+        // A view of no buffer: zeros.
+        create_srv(null, std::ptr::null_mut(), std::ptr::null(), at);
+        assert_eq!(tail(), [0; 4]);
+        TEST_SHADER_PAGES.set(None);
+    }
+
     /// A released resource's views go stale; the same view of a new
     /// resource at the same address is a new record.
     #[test]
@@ -2549,6 +2673,9 @@ mod tests {
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
         let resource = 0x7777_0000usize as This;
+        // A made-up resource: no console descriptor is made from it
+        // (`VICTORY_SHADER_PAGES` would read the resource).
+        TEST_SHADER_PAGES.set(Some(false));
         create_srv(null, resource, std::ptr::null(), a);
         assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
         forget(0x7777_0000);
@@ -2558,6 +2685,7 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+        TEST_SHADER_PAGES.set(None);
     }
 
     #[cfg(windows)]

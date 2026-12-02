@@ -72,7 +72,7 @@ enum Held {
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
-    Run(Vec<crate::list::Detached>, Vec<usize>),
+    Run(Vec<crate::list::Detached>, Vec<usize>, crate::pages::Snapshot),
     /// A signal of the queue's, due after what it holds before it.
     Signal(usize, u64),
 }
@@ -132,6 +132,19 @@ pub(crate) fn cuts() -> bool {
     waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
+/// When paging cuts a list but value waits are recorded using the legacy
+/// policy, carry those waits onto the new parts at their original scope.
+#[cfg(windows)]
+pub(crate) fn page_wait_split() -> Option<bool> {
+    (crate::pages::enabled() && waits() && !cuts()).then(split)
+}
+
+#[cfg(windows)]
+fn first_cut(lists: &[This]) -> usize {
+    let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    if first < lists.len() && page_wait_split().is_some() { 0 } else { first }
+}
+
 /// Whether a present runs what queues still hold (on by default: a wait
 /// is not kept across frames). `VICTORY_WAIT_FORCE=0` keeps it held: for
 /// finding out whether the title's waits reach across its presents; a
@@ -149,15 +162,12 @@ fn forces() -> bool {
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
 #[cfg(windows)]
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], pages: &crate::pages::Snapshot) {
     let Some(host) = crate::host::host() else {
         return;
     };
     let first = if !behind::on() && lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
+        first_cut(lists)
     } else {
         0
     };
@@ -181,13 +191,13 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_ring_parts(taken, order, &[], Some(queue(this).ring));
+        host.execute_ring_parts(taken, order, &[], Some(queue(this).ring), pages);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute_ring(&now, Some(queue(this).ring));
+        host.execute_ring_mapped(&now, Some(queue(this).ring), pages);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -212,7 +222,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order));
+                held.push(Held::Run(taken, order, pages.clone()));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -229,7 +239,7 @@ fn submit_cut(this: This, lists: &[This]) {
 /// shortcut: a wait still holds its whole list, not only the commands
 /// after it; and lists named twice among those held stay in one piece.
 #[cfg(windows)]
-fn submit_split(this: This, lists: &[This]) {
+fn submit_split(this: This, lists: &[This], pages: &crate::pages::Snapshot) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -262,7 +272,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute_ring(&now, Some(queue(this).ring));
+        host.execute_ring_mapped(&now, Some(queue(this).ring), pages);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -293,7 +303,7 @@ fn submit_split(this: This, lists: &[This]) {
             let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
             pieces.extend(waits.into_iter().map(Held::Value));
             let (taken, order) = crate::list::detach(&lists[from..to]);
-            pieces.push(Held::Run(taken, order));
+            pieces.push(Held::Run(taken, order, pages.clone()));
             from = to;
         }
         lock(&queue(this).held).extend(pieces);
@@ -423,7 +433,7 @@ fn release_held_now(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order) => {
+                    Held::Run(lists, order, pages) => {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -450,14 +460,14 @@ fn release_held_now(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            host.execute_ring_parts(lists, order, &[], Some(queue.ring));
+                            host.execute_ring_parts(lists, order, &[], Some(queue.ring), &pages);
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute_ring(&runs, Some(queue.ring));
+                                        host.execute_ring_mapped(&runs, Some(queue.ring), &pages);
                                         true
                                     }
                                     None => false,
@@ -523,6 +533,14 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     create_inner(desc, None, iid, out)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn page_test_queue() -> This {
+    let desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 0 };
+    let mut result = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut result), S_OK);
+    result
 }
 
 fn create_inner(desc: QueueDesc, console: Option<(u32, u32)>, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -601,20 +619,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let pages = crate::pages::snapshot();
         let ring = (!this.is_null()).then(|| queue(this).ring);
         if let Some(ring) = ring {
             crate::host::card_clock::title_lists(ring, lists);
         }
         if behind::on() && !this.is_null() {
-            behind::submit(this, lists);
+            behind::submit(this, lists, pages);
             return;
         }
-        if cuts() && !this.is_null() {
-            submit_cut(this, lists);
+        if !this.is_null() && (cuts() || (crate::pages::enabled() && lists.iter().any(|&l| crate::list::cut_list(l)))) {
+            submit_cut(this, lists, &pages);
             return;
         }
         if waits() && split() && !this.is_null() {
-            submit_split(this, lists);
+            submit_split(this, lists, &pages);
             return;
         }
         // A list that waits for a memory value not there yet: the queue
@@ -635,7 +654,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order)
+            Held::Run(taken, order, pages.clone())
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -659,7 +678,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute_ring(&host_lists, ring);
+        host.execute_ring_mapped(&host_lists, ring, &pages);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -994,6 +1013,12 @@ extern "system" fn present(
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
+    let mapping_ns = crate::pages::take_mapping_time();
+    #[cfg(windows)]
+    if !behind::on() || this.is_null() {
+        crate::pages::frame(frame, mapping_ns);
+    }
+    #[cfg(windows)]
     crate::host::card_clock::passes_on_present_call(frame);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1089,7 +1114,7 @@ extern "system" fn present(
                 });
             }
         }
-        behind::present(this, layers, frame);
+        behind::present(this, layers, frame, mapping_ns);
         return S_OK;
     }
     #[cfg(windows)]
@@ -1249,8 +1274,8 @@ const PAGE: u64 = 64 << 10;
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). With shader pages, each title
+/// submission captures its mappings when given to the queue.
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1265,6 +1290,8 @@ extern "system" fn copy_page_mappings(
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    let _pages = crate::pages::mapping();
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }

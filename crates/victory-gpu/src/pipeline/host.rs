@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use victory_shader::emit::{PAGES_BASE_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -499,6 +499,7 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    legacy: bool,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -512,7 +513,7 @@ pub(crate) struct Stage {
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
-            .translated()
+            .translated_for_pipeline(self.legacy)
             .expect("host pipelines are made from translated shaders")
     }
 }
@@ -524,6 +525,8 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Root parameter index of the page heap base, when a stage needs it.
+    pub(crate) pages_base: Option<u32>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -576,6 +579,15 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
     ) -> Result<HostPipeline, FailReason> {
+        Self::try_new_variant(key, shaders, g, false)
+    }
+
+    pub(super) fn try_new_variant(
+        key: &str,
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        force_legacy: bool,
+    ) -> Result<HostPipeline, FailReason> {
         if super::skip_reason(key, shaders).is_some() {
             return Err(FailReason::Skipped);
         }
@@ -622,6 +634,8 @@ impl HostPipeline {
                 return Err(FailReason::Untranslated);
             }
         }
+        // All stages touching the same title bytes must use the same backing.
+        let legacy = force_legacy || stages.iter().any(|(s, _)| s.translated().is_some_and(|t| !t.host.paged));
         let host = host().ok_or(FailReason::Refused)?;
 
         // The root signature the translated shaders' bindings define.
@@ -632,8 +646,9 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
-            let t = &shader.translated().ok_or(FailReason::Untranslated)?.host;
+            let t = &shader.translated_for_pipeline(legacy).ok_or(FailReason::Untranslated)?.host;
             let mut stage = Stage {
+                legacy,
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
@@ -750,6 +765,21 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let pages_base = bound.iter().any(|s| s.translated().host.paged).then(|| {
+            let index = params.len() as u32;
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: PAGES_BASE_SPACE,
+                        Num32BitValues: 1,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+            index
+        });
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -758,7 +788,7 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            stages.get(i).and_then(|(s, _)| s.translated_for_pipeline(legacy)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -806,6 +836,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                pages_base,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 tag: crate::host::card_clock::PipelineTag::new(
@@ -882,6 +913,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                pages_base,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 tag: crate::host::card_clock::PipelineTag::new(
@@ -902,8 +934,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated().ok_or(FailReason::Untranslated)?.host.dxil;
+            let ps = stages.get(1).and_then(|(s, _)| s.translated_for_pipeline(legacy));
+            let vs = &stages[0].0.translated_for_pipeline(legacy).ok_or(FailReason::Untranslated)?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
@@ -1006,6 +1038,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            pages_base,
             stages: bound,
             name: format!("{shaders:?}"),
             tag: crate::host::card_clock::PipelineTag::new(

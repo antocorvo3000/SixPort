@@ -9,6 +9,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
+#[path = "pages.rs"]
+mod pages;
+/// Scalar loads through the page table, a child module so it shares the
+/// emitter's state.
+#[path = "pages_scalar.rs"]
+mod pages_scalar;
+#[path = "paged_buffer.rs"]
+mod paged_buffer;
+#[cfg(all(test, windows))]
+#[path = "pages_tests.rs"]
+mod pages_tests;
 use super::bitcode::census::{self, Category};
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, Ty, V, pred};
 use super::container::SigElement;
@@ -31,6 +42,8 @@ pub(super) mod intersect;
 #[path = "guest_address.rs"]
 mod guest_address;
 pub(super) use guest_address::with_picked_addresses;
+#[cfg(test)]
+pub(super) use pages_scalar::UNPAGED;
 
 pub(super) const DESCRIPTOR_DATA: &str = "a descriptor read only as data";
 #[path = "packed_mask.rs"]
@@ -231,6 +244,8 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    /// The last GiB window and directory entry in the current native block.
+    page_directory: Option<(V, V)>,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
@@ -2829,6 +2844,7 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            page_directory: None,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
@@ -3625,6 +3641,7 @@ impl<'a> Lower<'a> {
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
+            self.page_directory = None;
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
@@ -3680,6 +3697,13 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if super::shader_pages()
+            && (!self.s.root_cbvs.is_empty()
+                || !self.s.root_srvs.is_empty()
+                || !self.s.root_uavs.is_empty())
+        {
+            return Err(unsupported(0, "a paged shader still uses mirrored buffer bindings"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4052,6 +4076,10 @@ impl<'a> Lower<'a> {
         match rp.root {
             RootType::ResourceHeap | RootType::SamplerHeap => return Val::I32(self.s.m.i32(0)),
             RootType::Constants | RootType::Table => {}
+            // Page tables: the root view's title address, as the console holds it.
+            RootType::Descriptor if super::shader_pages() && dword < 2 => {
+                return Val::I32(self.paged_root_word(rp.slot, dword));
+            }
             _ => return Val::Missing("a root descriptor"),
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();
@@ -6905,14 +6933,32 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
+                if super::shader_pages() {
+                    return Err(unsupported(offset, "a BVH access in a paged shader"));
+                }
                 return self
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
             }
             Fields::Image { .. } => self.image(inst, b, i),
+            Fields::Buffer { .. } if super::shader_pages() => {
+                let category = match name {
+                    n if n.starts_with("buffer_atomic_") => Category::PageAtomic,
+                    n if n.contains("store_format") => Category::PageTypedStore,
+                    n if n.contains("load_format") => Category::PageTypedLoad,
+                    n if n.starts_with("buffer_store_") => Category::PageVectorStore,
+                    _ => Category::PageVectorLoad,
+                };
+                self.with_census_category(category, |l| l.paged_buffer(inst, b, i))
+                    .map_err(|why| unsupported(offset, why))?;
+                Ok(())
+            }
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.with_census_category(Category::Lds, |l| l.ds(inst, b, i)),
+            Fields::Flat { .. } if super::shader_pages() => {
+                return Err(unsupported(offset, "a flat access in a paged shader"));
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -7670,6 +7716,9 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        if super::shader_pages() && self.paged_smem(inst, site)? {
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
@@ -8463,6 +8512,11 @@ impl<'a> Lower<'a> {
         } else {
             load(self, off, total / 32)
         };
+        Ok(self.format_channels(&words, bits, numeric, channels))
+    }
+
+    fn format_channels(&mut self, words: &[V], bits: &[u32], numeric: Numeric, channels: u32) -> Vec<V> {
+        let c = self.cur;
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
         let mut at = 0;
@@ -8570,7 +8624,7 @@ impl<'a> Lower<'a> {
             out.push(self.s.m.i32(if k == 3 { one } else { 0 }));
         }
         out.truncate(channels as usize);
-        Ok(out)
+        out
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
@@ -8827,6 +8881,9 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        if super::shader_pages() && !sampler && matches!(props.0 & 0xff, 10..=13) {
+            return Err("a paged shader still needs a mirrored buffer handle");
+        }
         if !census::enabled() {
             return self.resource_handle(site, src, sampler, props);
         }
@@ -15605,6 +15662,7 @@ mod tests {
             root_uavs: lowered.root_uavs,
             written_root_uavs: lowered.written_root_uavs,
             writes_guest_memory: lowered.writes_guest_memory,
+            paged: false,
             root_indexed_views: Vec::new(),
             half_views: lowered.half_views,
         };

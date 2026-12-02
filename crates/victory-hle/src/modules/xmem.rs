@@ -11,7 +11,8 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, RwLockWriteGuard};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -789,9 +790,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let lots = victory_gpu::page_lots() > 0 && !on_wine();
     let mut sections: Vec<Arc<Section>> = Vec::new();
     if lots {
+        let lot_pages = if victory_gpu::pages::enabled() {
+            victory_gpu::pages::SECTION_PAGES
+        } else {
+            LOT_PAGES
+        };
         let mut left = n;
         while left > 0 {
-            let take = left.min(LOT_PAGES);
+            let take = left.min(lot_pages);
             let handle = create(take * PAGE, true);
             if handle.is_null() {
                 let error = std::io::Error::last_os_error();
@@ -844,8 +850,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// Page lots: the most pages in one section (4000 MiB; the card opens a
-/// committed section as one heap only under 4 GiB).
+/// Page lots without shader pages: the most pages in one section
+/// (4000 MiB, under the card's 4 GiB limit for opened heaps).
 const LOT_PAGES: usize = 64_000;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -1135,6 +1141,197 @@ fn merged(mut pieces: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     runs
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MapCounts {
+    map_calls: u64,
+    scatter_calls: u64,
+    pages_mapped: u64,
+    pages_unmapped: u64,
+    alias_calls: u64,
+    alias_pages: u64,
+    repeat_calls: u64,
+    repeat_pages: u64,
+    alias_unmapped: u64,
+}
+
+impl MapCounts {
+    fn since(self, prev: Self) -> Self {
+        Self {
+            map_calls: self.map_calls.saturating_sub(prev.map_calls),
+            scatter_calls: self.scatter_calls.saturating_sub(prev.scatter_calls),
+            pages_mapped: self.pages_mapped.saturating_sub(prev.pages_mapped),
+            pages_unmapped: self.pages_unmapped.saturating_sub(prev.pages_unmapped),
+            alias_calls: self.alias_calls.saturating_sub(prev.alias_calls),
+            alias_pages: self.alias_pages.saturating_sub(prev.alias_pages),
+            repeat_calls: self.repeat_calls.saturating_sub(prev.repeat_calls),
+            repeat_pages: self.repeat_pages.saturating_sub(prev.repeat_pages),
+            alias_unmapped: self.alias_unmapped.saturating_sub(prev.alias_unmapped),
+        }
+    }
+}
+
+/// Counters sizing how often and how many pages the title changes in its GPU
+/// memory map through `XMemMapPhysicalPages`, `XMemMapPhysicalPagesScatter`,
+/// `map_alias`, and `map_repeated_alias`.
+struct MapCounters {
+    map_calls: AtomicU64,
+    scatter_calls: AtomicU64,
+    pages_mapped: AtomicU64,
+    pages_unmapped: AtomicU64,
+    alias_calls: AtomicU64,
+    alias_pages: AtomicU64,
+    repeat_calls: AtomicU64,
+    repeat_pages: AtomicU64,
+    alias_unmapped: AtomicU64,
+}
+
+impl MapCounters {
+    const fn new() -> Self {
+        Self {
+            map_calls: AtomicU64::new(0),
+            scatter_calls: AtomicU64::new(0),
+            pages_mapped: AtomicU64::new(0),
+            pages_unmapped: AtomicU64::new(0),
+            alias_calls: AtomicU64::new(0),
+            alias_pages: AtomicU64::new(0),
+            repeat_calls: AtomicU64::new(0),
+            repeat_pages: AtomicU64::new(0),
+            alias_unmapped: AtomicU64::new(0),
+        }
+    }
+
+    fn record_map(&self, pages: u64, unmap: bool) {
+        self.map_calls.fetch_add(1, Ordering::Relaxed);
+        if pages > 0 {
+            if unmap {
+                self.pages_unmapped.fetch_add(pages, Ordering::Relaxed);
+            } else {
+                self.pages_mapped.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_scatter(&self, mapped: u64, unmapped: u64) {
+        self.scatter_calls.fetch_add(1, Ordering::Relaxed);
+        if mapped > 0 {
+            self.pages_mapped.fetch_add(mapped, Ordering::Relaxed);
+        }
+        if unmapped > 0 {
+            self.pages_unmapped.fetch_add(unmapped, Ordering::Relaxed);
+        }
+    }
+
+    fn record_alias(&self, pages: u64, unmap: bool) {
+        self.alias_calls.fetch_add(1, Ordering::Relaxed);
+        if pages > 0 {
+            if unmap {
+                self.pages_unmapped.fetch_add(pages, Ordering::Relaxed);
+                self.alias_unmapped.fetch_add(pages, Ordering::Relaxed);
+            } else {
+                self.alias_pages.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_repeat(&self, pages: u64, unmap: bool) {
+        self.repeat_calls.fetch_add(1, Ordering::Relaxed);
+        if pages > 0 {
+            if unmap {
+                self.pages_unmapped.fetch_add(pages, Ordering::Relaxed);
+                self.alias_unmapped.fetch_add(pages, Ordering::Relaxed);
+            } else {
+                self.repeat_pages.fetch_add(pages, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> MapCounts {
+        MapCounts {
+            map_calls: self.map_calls.load(Ordering::Relaxed),
+            scatter_calls: self.scatter_calls.load(Ordering::Relaxed),
+            pages_mapped: self.pages_mapped.load(Ordering::Relaxed),
+            pages_unmapped: self.pages_unmapped.load(Ordering::Relaxed),
+            alias_calls: self.alias_calls.load(Ordering::Relaxed),
+            alias_pages: self.alias_pages.load(Ordering::Relaxed),
+            repeat_calls: self.repeat_calls.load(Ordering::Relaxed),
+            repeat_pages: self.repeat_pages.load(Ordering::Relaxed),
+            alias_unmapped: self.alias_unmapped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct MapLogGate {
+    start: OnceLock<Instant>,
+    last_ms: AtomicU64,
+    prev: Mutex<MapCounts>,
+}
+
+impl MapLogGate {
+    const fn new() -> Self {
+        Self {
+            start: OnceLock::new(),
+            last_ms: AtomicU64::new(0),
+            prev: Mutex::new(MapCounts {
+                map_calls: 0,
+                scatter_calls: 0,
+                pages_mapped: 0,
+                pages_unmapped: 0,
+                alias_calls: 0,
+                alias_pages: 0,
+                repeat_calls: 0,
+                repeat_pages: 0,
+                alias_unmapped: 0,
+            }),
+        }
+    }
+
+    /// Returns the elapsed window in milliseconds and the counter deltas at most
+    /// once per second.
+    fn take_if_due(&self, now: Instant, counters: &MapCounters) -> Option<(u64, MapCounts)> {
+        let start = *self.start.get_or_init(|| now);
+        let now_ms = now.saturating_duration_since(start).as_millis() as u64;
+        let prev_ms = self.last_ms.load(Ordering::Relaxed);
+        let elapsed_ms = now_ms.saturating_sub(prev_ms);
+        if elapsed_ms < 1000 {
+            return None;
+        }
+        if self
+            .last_ms
+            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        let mut prev = self.prev.lock().unwrap_or_else(|e| e.into_inner());
+        let current = counters.snapshot();
+        let delta = current.since(*prev);
+        *prev = current;
+        Some((elapsed_ms, delta))
+    }
+}
+
+static MAP_COUNTERS: MapCounters = MapCounters::new();
+static MAP_LOG_GATE: MapLogGate = MapLogGate::new();
+
+fn maybe_log_map_counters() {
+    let Some((elapsed_ms, delta)) = MAP_LOG_GATE.take_if_due(Instant::now(), &MAP_COUNTERS) else {
+        return;
+    };
+    tracing::info!(
+        elapsed_ms,
+        map_calls = delta.map_calls,
+        scatter_calls = delta.scatter_calls,
+        pages_mapped = delta.pages_mapped,
+        pages_unmapped = delta.pages_unmapped,
+        alias_calls = delta.alias_calls + delta.repeat_calls,
+        alias_pages = delta.alias_pages + delta.repeat_pages,
+        repeat_calls = delta.repeat_calls,
+        repeat_pages = delta.repeat_pages,
+        alias_unmapped = delta.alias_unmapped,
+        "xmem GPU memory map changes"
+    );
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1143,6 +1340,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let _timed = mapping::measure();
+    MAP_COUNTERS.record_map(n as u64, pages.is_null());
+    maybe_log_map_counters();
     map_physical_pages(address, n, pages)
 }
 
@@ -1195,6 +1394,7 @@ fn replace_view_in_place(physical: &mut Physical, base: usize, len: usize, slice
 }
 
 fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
+    let _pages = victory_gpu::pages::mapping();
     let base = address as usize;
     let skip = map_skip_same();
     if n == 0 && skip {
@@ -1344,6 +1544,24 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _pages = victory_gpu::pages::mapping();
+    let (mapped, unmapped) = if pages.is_null() {
+        (0, n as u64)
+    } else {
+        let mut mapped = 0u64;
+        let mut unmapped = 0u64;
+        for i in 0..n {
+            // SAFETY: the title passes `n` page numbers when `pages` is non-null.
+            if unsafe { *pages.add(i) } == 0 {
+                unmapped += 1;
+            } else {
+                mapped += 1;
+            }
+        }
+        (mapped, unmapped)
+    };
+    MAP_COUNTERS.record_scatter(mapped, unmapped);
+    maybe_log_map_counters();
     let threads = mapping::threads();
     if threads > 1 && n > 1 {
         let _timed = mapping::measure();
@@ -1366,7 +1584,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_physical_pages(address, 1, page).is_null() {
             return 0;
         }
     }
@@ -1380,10 +1598,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _timed = mapping::measure();
+    MAP_COUNTERS.record_alias(len.div_ceil(PAGE as u64), from == 0);
+    maybe_log_map_counters();
     map_alias_with_threads(to, from, len, mapping::threads())
 }
 
 fn map_alias_with_threads(to: u64, from: u64, len: u64, threads: usize) -> bool {
+    let _pages = victory_gpu::pages::mapping();
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let skip = map_skip_same();
     if len == 0 && skip {
@@ -1510,6 +1731,8 @@ impl Physical {
 
 pub(crate) fn map_repeated_alias(to: u64, from: u64, count: u32) -> bool {
     let _timed = mapping::measure();
+    MAP_COUNTERS.record_repeat(u64::from(count), from == 0);
+    maybe_log_map_counters();
     mapping::repeat(to, from, count, mapping::threads())
 }
 
@@ -1684,6 +1907,7 @@ fn note_gpu_view(base: usize, len: usize, slice: &Slice) {
 
 fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     note_gpu_view(base, len, &slice);
+    victory_gpu::pages::mapped(base, len, slice.section.handle as usize, slice.index);
     for k in 0..len.div_ceil(PAGE) {
         physical.shown.entry(slice.key(k)).or_default().push(base + k * PAGE);
         if track_touched() {
@@ -1828,6 +2052,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 
 fn forget_view(physical: &mut Physical, at: usize) -> Option<(usize, Slice)> {
     let (size, slice) = physical.views.remove(&at)?;
+    victory_gpu::pages::unmapped(at, size);
     for k in 0..size.div_ceil(PAGE) {
         let key = slice.key(k);
         if let Some(addresses) = physical.shown.get_mut(&key) {
@@ -2241,7 +2466,67 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "diagnostics")]
+    mod shader_pages;
+
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn warp_shader_page_table_matches_xmem_views() {
+        if !victory_gpu::pages::enabled() || std::env::var_os("VICTORY_D3D12_WARP").is_none() {
+            return;
+        }
+        let a = allocate(6);
+        let b = allocate(2);
+        let slot = |page| {
+            let physical = physical();
+            let section = physical.pages[&page].section.handle as usize;
+            victory_gpu::pages::slot_for_test(section).unwrap()
+        };
+        assert_eq!(slot(b[0]), slot(a[0]) + 1);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 10 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let at = |i: usize| base.wrapping_byte_add(i * PAGE);
+        let addresses: Vec<_> = (0..10).map(|i| at(i) as usize).collect();
+        let compare = || {
+            let got = victory_gpu::pages::readback_for_test(&addresses).expect("read shader page table on WARP");
+            let views = physical();
+            for (&address, [directory, entry, value]) in addresses.iter().zip(got) {
+                if let Some(slice) = views.slice_at(address) {
+                    let slot = victory_gpu::pages::slot_for_test(slice.section.handle as usize).unwrap();
+                    assert_ne!(directory, 0, "missing window for {address:#x}");
+                    assert_eq!(entry, ((slot + 1) << 27) | slice.index as u32, "{address:#x}");
+                    // SAFETY: xmem records a readable view of this dword.
+                    assert_eq!(value, unsafe { (address as *const u32).read() }, "{address:#x}");
+                } else {
+                    assert_eq!(entry, 0, "{address:#x}");
+                }
+            }
+        };
+        compare();
+        assert_eq!(XMemMapPhysicalPages(base, 6, a.as_ptr()), base);
+        for (i, &page) in a.iter().chain(&b).enumerate() {
+            assert!(write_physical(&[page], 0, &(123 + i as u32).to_le_bytes()));
+        }
+        compare();
+        assert!(map_alias_with_threads(at(6) as u64, at(1) as u64, 2 * PAGE as u64, 1));
+        assert!(mapping::repeat(at(8) as u64, at(4) as u64, 2, 4));
+        compare();
+        assert_eq!(XMemMapPhysicalPages(at(2), 1, std::ptr::null()), at(2));
+        assert!(mapping::scatter(&[(at(0) as usize, b[0]), (at(4) as usize, b[1]), (at(7) as usize, 0)], 4));
+        compare();
+        let scatter = [at(2)];
+        assert_eq!(XMemMapPhysicalPagesScatter(scatter.as_ptr(), 1, b.as_ptr()), 1);
+        assert_eq!(XMemMapPhysicalPages(at(1), 1, a[5..].as_ptr()), at(1));
+        assert!(!mapping::scatter(&[(at(8) as usize, a[0]), (at(9) as usize, 1), (at(5) as usize, b[0])], 4));
+        compare();
+        assert!(map_alias(base as u64, 0, 10 * PAGE as u64));
+        compare();
+        assert_eq!(XMemFreePhysicalPages(a.len(), a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(b.len(), b.as_ptr()), 1);
+        free_placeholders(base, 10 * PAGE);
+    }
 
     fn free_placeholders(base: *mut c_void, len: usize) {
         // SAFETY: the test owns this reservation, now entirely placeholders.
@@ -2947,7 +3232,10 @@ mod tests {
         assert!(map_alias_with_threads(a as u64, 0, (4 * PAGE) as u64, 1));
         let after = victory_gpu::title_memory_redundant_snapshot();
         assert!(after[SamePage as usize] >= before[SamePage as usize] + 8);
-        assert!(after[AlreadyCommitted as usize] > 0);
+        // Sections committed whole (page lots) count no commits per page.
+        if victory_gpu::page_lots() == 0 {
+            assert!(after[AlreadyCommitted as usize] > 0);
+        }
 
         MAP_SKIP_SAME_IN_TEST.set(None);
         assert!(map_alias_with_threads(b as u64, 0, (4 * PAGE) as u64, 4));
@@ -3096,7 +3384,10 @@ mod tests {
         }
         let after = victory_gpu::title_memory_redundant_snapshot();
         assert!(after[UnmapThenMap as usize] >= before[UnmapThenMap as usize] + 8);
-        assert!(after[AlreadyCommitted as usize] >= before[AlreadyCommitted as usize] + 8);
+        // Sections committed whole (page lots) count no commits per page.
+        if victory_gpu::page_lots() == 0 {
+            assert!(after[AlreadyCommitted as usize] >= before[AlreadyCommitted as usize] + 8);
+        }
 
         MAP_SKIP_SAME_IN_TEST.set(None);
         assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
@@ -3135,5 +3426,126 @@ mod tests {
 
         MAP_SKIP_SAME_IN_TEST.set(None);
         assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn map_counters_record_exact_deltas_and_rate_limit_logging() {
+        use std::time::Duration;
+
+        let counters = MapCounters::new();
+        let gate = MapLogGate::new();
+        let t0 = Instant::now();
+        assert_eq!(gate.take_if_due(t0, &counters), None);
+
+        counters.record_map(4, false);
+        counters.record_map(2, true);
+        counters.record_scatter(3, 1);
+        counters.record_alias(5, false);
+        counters.record_alias(2, true);
+        counters.record_repeat(3, false);
+
+        assert_eq!(gate.take_if_due(t0 + Duration::from_millis(500), &counters), None);
+        assert_eq!(gate.take_if_due(t0 + Duration::from_millis(999), &counters), None);
+
+        let (elapsed_ms, delta) = gate
+            .take_if_due(t0 + Duration::from_millis(1000), &counters)
+            .expect("due at 1000 ms");
+        assert_eq!(elapsed_ms, 1000);
+        assert_eq!(
+            delta,
+            MapCounts {
+                map_calls: 2,
+                scatter_calls: 1,
+                pages_mapped: 7,
+                pages_unmapped: 5,
+                alias_calls: 2,
+                alias_pages: 5,
+                repeat_calls: 1,
+                repeat_pages: 3,
+                alias_unmapped: 2,
+            }
+        );
+
+        assert_eq!(gate.take_if_due(t0 + Duration::from_millis(1500), &counters), None);
+        assert_eq!(gate.take_if_due(t0 + Duration::from_millis(1999), &counters), None);
+
+        counters.record_scatter(0, 2);
+        let (elapsed_ms, delta) = gate
+            .take_if_due(t0 + Duration::from_millis(2000), &counters)
+            .expect("due at 2000 ms");
+        assert_eq!(elapsed_ms, 1000);
+        assert_eq!(
+            delta,
+            MapCounts {
+                scatter_calls: 1,
+                pages_unmapped: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn map_counters_count_real_mapping_apis() {
+        let pages = allocate(3);
+        let reserve = || {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                3 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            p
+        };
+        let (a, b, c) = (reserve(), reserve(), reserve());
+        let at_b = |i: usize| b.wrapping_byte_add(i * PAGE);
+
+        let b0 = MAP_COUNTERS.snapshot();
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let b1 = MAP_COUNTERS.snapshot();
+        assert!(b1.map_calls > b0.map_calls);
+        assert!(b1.pages_mapped >= b0.pages_mapped + 3);
+
+        let scatter_addrs = [at_b(0), at_b(1), at_b(2)];
+        let scatter_pages = [pages[0], 0, pages[2]];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(scatter_addrs.as_ptr(), 3, scatter_pages.as_ptr()),
+            1
+        );
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(scatter_addrs.as_ptr(), 2, std::ptr::null()),
+            1
+        );
+        let b2 = MAP_COUNTERS.snapshot();
+        assert!(b2.scatter_calls >= b1.scatter_calls + 2);
+        assert!(b2.pages_mapped >= b1.pages_mapped + 2);
+        assert!(b2.pages_unmapped >= b1.pages_unmapped + 3);
+
+        assert!(map_alias(b as u64, a as u64, (2 * PAGE) as u64));
+        assert!(map_repeated_alias(c as u64, a as u64, 3));
+        let b3 = MAP_COUNTERS.snapshot();
+        assert!(b3.alias_calls > b2.alias_calls);
+        assert!(b3.alias_pages >= b2.alias_pages + 2);
+        assert!(b3.repeat_calls > b2.repeat_calls);
+        assert!(b3.repeat_pages >= b2.repeat_pages + 3);
+
+        assert!(map_alias(b as u64, 0, (2 * PAGE) as u64));
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert!(map_alias(c as u64, 0, (3 * PAGE) as u64));
+        let b4 = MAP_COUNTERS.snapshot();
+        assert!(b4.map_calls > b3.map_calls);
+        assert!(b4.alias_calls >= b3.alias_calls + 2);
+        assert!(b4.pages_unmapped >= b3.pages_unmapped + 8);
+        assert!(b4.alias_unmapped >= b3.alias_unmapped + 5);
+
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        for r in [a, b, c] {
+            // SAFETY: owned by the test, now placeholders only (one, or several to join first).
+            unsafe {
+                VirtualFree(r, 3 * PAGE, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+                assert_ne!(VirtualFree(r, 0, MEM_RELEASE), 0);
+            }
+        }
     }
 }

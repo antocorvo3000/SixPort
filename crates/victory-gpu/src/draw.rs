@@ -719,6 +719,8 @@ pub(crate) struct State {
     /// Draw-state caches (`VICTORY_DRAW_STATE_CACHE=1`).
     cached_skipped: Option<(usize, bool)>,
     cached_pipeline: Option<(usize, usize, bool)>,
+    /// The variant chosen for the current command, including a pending PSO.
+    command_pipeline: Option<Option<(usize, bool)>>,
     host_root_params: [Vec<BoundRoot>; 2],
     user_data_scratch: Vec<u32>,
     vb_cache: ResolvedSlots,
@@ -2019,6 +2021,21 @@ impl State {
     }
 
     fn resolve_pipeline(&mut self) -> Option<(&HostPipeline, bool)> {
+        if let Some(selected) = self.command_pipeline {
+            // SAFETY: this command still owns the title pipeline from which
+            // draw_memory_path obtained the pointer.
+            return selected.map(|(p, builder)| (unsafe { &*(p as *const HostPipeline) }, builder));
+        }
+        let this = self.pipeline as This;
+        let view_heap = self.heaps[0];
+        let (p, builder) = self.resolve_primary_pipeline()?;
+        if p.pages_base.is_some() && crate::pages::enabled() && Self::needs_legacy_variant(p, view_heap) {
+            return Some((crate::pipeline::legacy_host_pipeline(this)?, builder));
+        }
+        Some((p, builder))
+    }
+
+    fn resolve_primary_pipeline(&mut self) -> Option<(&HostPipeline, bool)> {
         if !draw_state_cache() {
             let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
             return Some((p, crate::pipeline::is_builder(self.pipeline as This)));
@@ -2035,6 +2052,43 @@ impl State {
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         self.cached_pipeline = Some((self.pipeline, std::ptr::from_ref(p) as usize, builder));
         Some((p, builder))
+    }
+
+    fn needs_legacy_variant(p: &HostPipeline, view_heap: usize) -> bool {
+        let Some(heap) = (view_heap != 0).then(|| crate::descriptor::heap(view_heap as This)) else {
+            return true;
+        };
+        let uses_buffer_descriptors = p.stages.iter().any(|s| {
+            s.translated().host.user_data.iter().any(|u| {
+                u.root == RootType::Other(victory_shader::emit::USER_HEAP_ADDRESS)
+            })
+        });
+        uses_buffer_descriptors && (!heap.title_backed() || crate::descriptor::legacy_only_views())
+    }
+
+    pub(crate) fn draw_memory_path(&mut self, compute: bool) -> (crate::host::MemoryPath, bool) {
+        use crate::host::MemoryPath;
+        if self.pipeline == 0 || self.pipeline_skipped() {
+            return (MemoryPath::Legacy, false);
+        }
+        let selected = self.resolve_pipeline();
+        let path = selected.filter(|(p, _)| p.pages_base.is_some() && compute == p.compute)
+            .map_or((MemoryPath::Legacy, false), |(p, _)| {
+                let writes = p.stages.iter().any(|s| s.translated().host.writes_guest_memory);
+                let copies = p.slots != 0 || p.stages.iter().any(|s| {
+                    let t = s.translated();
+                    t.indexed_layout || t.used.iter().any(|u| {
+                        u.dwords == 8 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+                    })
+                });
+                (if writes { MemoryPath::PagedWrite } else { MemoryPath::Paged }, copies)
+            });
+        self.command_pipeline = Some(selected.map(|(p, builder)| (std::ptr::from_ref(p) as usize, builder)));
+        path
+    }
+
+    pub(crate) fn finish_draw_command(&mut self) {
+        self.command_pipeline = None;
     }
 
     /// GPU address of the binding's start: the reserved resource plus the in-tile
@@ -2431,7 +2485,10 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            USER_GROUP_BASE, USER_HEAP_ADDRESS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_TITLE_TABLE_OFFSET,
+            USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+        };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE || kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2457,6 +2514,26 @@ impl State {
                 }
                 _ => 0,
             };
+        }
+        // Shader page tables (`VICTORY_SHADER_PAGES`): a paged program reads
+        // the title's descriptors and root views itself, by their title
+        // addresses, through the page table.
+        if kind == USER_HEAP_ADDRESS || kind == USER_HEAP_ADDRESS + 1 {
+            let start = match self.heaps[0] {
+                0 => 0,
+                h => crate::descriptor::heap(h as This).start,
+            };
+            return if kind == USER_HEAP_ADDRESS { start as u32 } else { (start >> 32) as u32 };
+        }
+        if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+            let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => address,
+                _ => 0,
+            };
+            return if kind == USER_ROOT_ADDRESS { address as u32 } else { (address >> 32) as u32 };
+        }
+        if kind == USER_TITLE_TABLE_OFFSET {
+            return self.user_value(compute, slot, RootType::Table, 0);
         }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
@@ -2794,6 +2871,66 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        // Shader page tables (`VICTORY_SHADER_PAGES`): a paged program finds
+        // the page table and the sections at this index of the bound view
+        // heap. Without them its buffer accesses would read zeros: the draw
+        // is dropped instead.
+        let paged = p.pages_base.is_some();
+        let view_heap = if crate::pages::enabled() && self.heaps[0] != 0 {
+            let heap = crate::descriptor::heap(self.heaps[0] as This);
+            heap.host().map(|host| (heap, host))
+        } else {
+            None
+        };
+        if let Some(param) = p.pages_base {
+            let base = view_heap.and_then(|(_, host)| crate::pages::base(host));
+            let Some(base) = base else {
+                once!("a paged program with no page table on its view heap is dropped");
+                return false;
+            };
+            crate::pages::note_paged_bind();
+            list.sync_paged_access();
+            let writes = p.stages.iter().any(|s| s.translated().host.writes_guest_memory);
+            list.record_memory_path(if writes { crate::host::MemoryPath::PagedWrite } else { crate::host::MemoryPath::Paged });
+            if writes {
+                list.note_unknown_uav_write();
+            }
+            // Shader pages in video memory: a program that stores may write
+            // through any root view it is given.
+            if crate::pages::vram::on() {
+                for root in self.roots_ref(compute) {
+                    if let Root::View(address) = *root {
+                        crate::pages::vram::note_root(address, writes);
+                    }
+                }
+            }
+            // SAFETY: an open list; `param` is the root signature's own.
+            unsafe {
+                if compute {
+                    l.SetComputeRoot32BitConstant(param, base, 0);
+                } else {
+                    l.SetGraphicsRoot32BitConstant(param, base, 0);
+                }
+            }
+        } else if crate::pages::enabled() {
+            crate::pages::note_legacy_bind();
+            list.record_memory_path(crate::host::MemoryPath::Legacy);
+        }
+        if let Some((heap, host)) = view_heap {
+            let frame = crate::frame::current();
+            if !paged {
+                host.note_legacy_bind(frame);
+            } else if p.stages.iter().any(|s| s.translated().indexed_layout) {
+                if host.needs_paged_buffer_pass(frame) {
+                    self.heap_buffers(list, false);
+                } else {
+                    host.note_skipped_buffer_pass(frame);
+                }
+                if host.texture_pass_frame.swap(frame, Ordering::Relaxed) != frame {
+                    Self::heap_textures_for_draw(list, heap, host);
+                }
+            }
+        }
         crate::record_timing::add_since(crate::record_timing::Stage::BindHeader, hdr_started);
         for stage in &p.stages {
             let t = stage.translated();
@@ -2801,7 +2938,7 @@ impl State {
                 self.indexed_textures(list, &t.root_heap_textures, compute);
             }
             STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, &t.host.half_views, compute);
+            let made = self.tables_impl(list, &t.used, &t.host.root_indexed_views, &t.host.half_views, compute, paged);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2852,6 +2989,9 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
+                        if kind == victory_shader::emit::USER_ROOT_ADDRESS {
+                            crate::pages::skip_buffer(t.stores);
+                        }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -2945,7 +3085,7 @@ impl State {
                     if srv && matches!(slot, victory_shader::emit::SLOT_STRIDES | victory_shader::emit::SLOT_TABLE_STRIDES) {
                         let hb_started = crate::record_timing::start();
                         let mut selected = false;
-                        let (heap_gpu, timing) = if slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        let (heap_gpu, timing) = if paged || slot == victory_shader::emit::SLOT_TABLE_STRIDES {
                             (self.table_strides(list), crate::record_timing::Stage::RootTableStrides)
                         } else if let Some(gpu) = t.root_heap_reads.as_deref()
                             .and_then(|reads| self.selected_heap_buffers(list, reads, compute))
@@ -2953,7 +3093,7 @@ impl State {
                             selected = true;
                             (Some(gpu), crate::record_timing::Stage::RootSelectedHeapBuffers)
                         } else {
-                            (self.heap_buffers(list), crate::record_timing::Stage::RootHeapBuffers)
+                            (self.heap_buffers(list, true), crate::record_timing::Stage::RootHeapBuffers)
                         };
                         trace_heap_buffer_shader(&stage.shader.hash, stage.shader.stage, slot, t.indexed_layout, selected);
                         crate::record_timing::add_since(timing, hb_started);
@@ -3368,7 +3508,7 @@ impl State {
     /// us which of the heap's a computed index names, so all of them are
     /// made ready, once per list (and incrementally mid-list when slots
     /// change or UAV writes need barriers).
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&self, list: &HostList, legacy: bool) -> Option<u64> {
         use crate::record_timing::{Scope, Stage};
         let setup = Scope::begin(Stage::HeapBufferSetup);
         let sync_reads = || {
@@ -3388,11 +3528,15 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        let shader_pages = crate::pages::enabled();
+        if legacy && shader_pages {
+            host.note_legacy_buffer_pass(crate::frame::current());
+        }
         let delta = heap_buffer_delta();
         let batch = delta && heap_buffer_batch();
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
-        let first_on_list = list.first_use(if delta { gpu as usize | 1 } else { ONCE });
+        let first_on_list = list.first_use(if delta || shader_pages { gpu as usize | 1 } else { ONCE });
         if first_on_list {
             list.mark_untracked_heap_reads();
             // The list may outlive the title's heap object, which owns the table.
@@ -3400,23 +3544,30 @@ impl State {
                 list.keep(buffer);
             }
         }
-        let has_changes = track_state && host.has_buffer_changes();
-        let needs_pass = heap_buffers_need_pass(first_on_list, list.needs_heap_reads(), has_changes, track_state);
+        // A paged writer can complete before this list even within a
+        // frame whose heap slots have not changed. Record its legacy
+        // refreshes here, so they run after that writer at submission.
+        let legacy_first_use = legacy && shader_pages && first_on_list;
+        // The first pass's full set of spans must be ready even if lists
+        // using the same heap were recorded on other threads.
+        let page_pass = shader_pages.then(|| host.lock_pages_buffer_pass());
+        let has_changes = (track_state || legacy_first_use) && host.has_buffer_changes();
+        let needs_pass = legacy_first_use || heap_buffers_need_pass(first_on_list, list.needs_heap_reads(), has_changes, track_state);
         if !delta && !needs_pass {
             return Some(gpu);
         }
         let frame = crate::frame::current();
-        let frame_due = delta && host.buffer_pass_due(frame);
+        let frame_due = (delta || shader_pages) && host.buffer_pass_due(frame);
         if !needs_pass && !frame_due {
             return Some(gpu);
         }
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let new_frame = if delta {
+        let new_frame = if delta || shader_pages {
             frame_due && host.begin_buffer_frame(frame)
         } else {
             FRAME.swap(frame, Ordering::Relaxed) != frame
         };
-        if !track_state && !new_frame {
+        if !track_state && !new_frame && !legacy_first_use {
             return Some(gpu);
         }
         // `VICTORY_HEAP_PASS_EVERY_MS=<ms>` (off by default): within a frame
@@ -3431,7 +3582,7 @@ impl State {
                 * 1000
         });
         static LAST_PASS_US: AtomicU64 = AtomicU64::new(0);
-        if every_us > 0 && !new_frame {
+        if every_us > 0 && !new_frame && !legacy_first_use {
             let now_us = crate::host::now_ms().saturating_mul(1000);
             let last = LAST_PASS_US.load(Ordering::Relaxed);
             if now_us.saturating_sub(last) < every_us
@@ -3448,12 +3599,12 @@ impl State {
         }
         drop(setup);
         let pre_changed = if !new_frame {
-            if !has_changes {
+            if !has_changes && !legacy_first_use {
                 sync_reads();
                 return Some(gpu);
             }
-            let changed = host.take_changed_with_keys();
-            if changed.is_empty() {
+            let changed = if has_changes { host.take_changed_with_keys() } else { Vec::new() };
+            if changed.is_empty() && !legacy_first_use {
                 sync_reads();
                 return Some(gpu);
             }
@@ -3461,22 +3612,23 @@ impl State {
         } else {
             None
         };
-        if crate::host::aside::on() {
+        if !shader_pages && crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
                 crate::descriptor::with_heap(at, |heap| {
                     heap.host()
                         .filter(|h| h.strides_gpu() == Some(gpu))
                         .map(|h| {
-                            Self::heap_buffer_pass(heap, h, frame, new_frame, pre_changed, delta, batch, None)
+                            Self::heap_buffer_pass(heap, h, frame, new_frame, false, pre_changed, delta, batch, None)
                         })
                 })
                 .flatten()
                 .unwrap_or_default()
             });
         } else {
-            let _ = Self::heap_buffer_pass(heap, host, frame, new_frame, pre_changed, delta, batch, Some(list));
+            let _ = Self::heap_buffer_pass(heap, host, frame, new_frame, legacy_first_use, pre_changed, delta, batch, Some(list));
         }
+        drop(page_pass);
         if track_state {
             sync_reads();
         }
@@ -3638,6 +3790,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         frame: u64,
         new_frame: bool,
+        legacy_first_use: bool,
         pre_changed: Option<Vec<(u32, u64)>>,
         delta: bool,
         batch: bool,
@@ -3645,6 +3798,7 @@ impl State {
     ) -> Vec<crate::host::aside::Refresh> {
         use crate::record_timing::{self, Scope, Stage};
         let started = std::time::Instant::now();
+        let _pages = crate::pages::Work::Heap.measure();
         let candidates = Scope::begin(Stage::HeapBufferCandidates);
         type HeapRange = crate::descriptor::host::HeapBufferRange;
         let (passes_full, slots): (bool, Vec<(u32, u64)>) = if !new_frame {
@@ -3825,7 +3979,7 @@ impl State {
             std::collections::HashMap::new();
         host.apply_buffer_updates(
             updates,
-            if new_frame {
+            if new_frame || legacy_first_use {
                 None
             } else {
                 Some(&mut touched_spans)
@@ -3834,7 +3988,7 @@ impl State {
             batch && !new_frame,
         );
         drop(apply);
-        let (views, spans): (u32, std::collections::HashMap<usize, HeapRange>) = if new_frame {
+        let (views, spans): (u32, std::collections::HashMap<usize, HeapRange>) = if new_frame || legacy_first_use {
             let _timing = Scope::begin(Stage::HeapBufferFrameSpans);
             host.frame_buffer_spans()
         } else {
@@ -3846,6 +4000,9 @@ impl State {
         let mut whole_guard = None;
         let mut out = Vec::new();
         let mut ranges = spans.values().peekable();
+        if let Some(list) = list.filter(|_| legacy_first_use) {
+            list.defer_heap_refreshes(ranges.by_ref());
+        }
         while let Some(range @ (shadow, from, to)) = ranges.next() {
             if shadow.unwatched() {
                 let key = shadow.id() as usize;
@@ -5626,7 +5783,7 @@ impl State {
     /// afresh as well, with that view in the unsigned format of the same
     /// layout (`descriptor::host::half_view`): the title's own slot keeps
     /// the title's format for the shaders that read it as floats.
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -5635,12 +5792,43 @@ impl State {
         half: &[(u8, u32)],
         compute: bool,
     ) -> Vec<(u8, u32)> {
+        self.tables_impl(list, used, indexed, half, compute, false)
+    }
+
+    fn tables_impl(
+        &mut self,
+        list: &HostList,
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        half: &[(u8, u32)],
+        compute: bool,
+        paged: bool,
+    ) -> Vec<(u8, u32)> {
+        let paged_resources;
+        let used = if paged {
+            // Native resource records distinguish 4-dword buffer descriptors
+            // from 8-dword images. The title still supplies host images and
+            // samplers, including mixed buffer/image root tables.
+            paged_resources = used.iter().copied().filter(|u| {
+                let buffer = u.kind == ResourceType::Cbv
+                    || (u.dwords == 4 && matches!(u.kind, ResourceType::Srv | ResourceType::Uav));
+                if buffer && u.root == RootType::Table {
+                    crate::pages::skip_buffer(u.kind == ResourceType::Uav && STORES.get());
+                    false
+                } else {
+                    true
+                }
+            }).collect::<Vec<_>>();
+            &paged_resources[..]
+        } else {
+            used
+        };
         // (A shader that moves halves through a table's views takes the
         // path below: only it shows them in the unsigned twin format.)
-        if table_reuse() && half.is_empty() {
+        if !paged && table_reuse() && half.is_empty() {
             return self.tables_reused(list, used, indexed, compute);
         }
-        if table_cache() && half.is_empty() {
+        if !paged && table_cache() && half.is_empty() {
             return self.tables_cached(list, used, indexed, compute);
         }
         let tables = |u: &&UsedResource| u.root == RootType::Table;
@@ -5831,7 +6019,7 @@ impl State {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
+                    Some(View::Constant(address, size)) if !paged => {
                         self.bind_table_constant(
                             list,
                             host,
@@ -5842,7 +6030,7 @@ impl State {
                             false,
                         );
                     }
-                    Some(view) => {
+                    Some(view) if !paged || !view.is_buffer_view() => {
                         sync_resident_for_view(list, &view);
                         match halved(self, slot, k * 8) {
                             Some(shown) => host.make_at(index, &shown),
@@ -5868,7 +6056,7 @@ impl State {
                             }
                         }
                     }
-                    None => {
+                    _ => {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
@@ -7594,7 +7782,10 @@ fn resolve_readable(kind: ResourceType, view: &View, stores: bool) -> ResolvedRe
         tex_srv,
         tex_uav,
         is_texture,
-        last_copy_gen: 0,
+        // A newly resolved view has not refreshed any command list. A
+        // fresh host list's generation can be zero, even when its shadow
+        // contains bytes from before a paged submission.
+        last_copy_gen: if crate::pages::enabled() { u64::MAX } else { 0 },
     }
 }
 
@@ -8417,10 +8608,14 @@ mod draw_state_cache_tests {
         crate::shadow::register(buf_addr as usize, buf_addr, 512);
         let shadow = crate::shadow::find(buf_addr, 512).unwrap();
 
-        // Populate descriptor slot 0 with a buffer CBV so `heap_buffer_pass` finds `shadow`.
-        let cbv = [buf_addr as u32, (buf_addr >> 32) as u32, 256, 0];
+        // A placed raw SRV is included in the indexed buffer pass.
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut srv = [0; 16];
+        srv[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]);
+        srv[10] = buf_addr as u32;
+        srv[11] = (buf_addr >> 32) as u32;
         let handle0 = heap.handle(0).unwrap();
-        crate::descriptor::create_cbv(null, &cbv, handle0);
+        crate::descriptor::create_placed_srv(null, &resource, &srv, handle0);
 
         let mut fill_dst = [0u8; 64];
         let mut copy_dst = [0u8; 64];
@@ -8433,6 +8628,7 @@ mod draw_state_cache_tests {
             host_heap,
             1,
             false,
+            false,
             Some(vec![(0, 0)]),
             true,
             true,
@@ -8443,7 +8639,7 @@ mod draw_state_cache_tests {
         inline_list.close();
 
         // Re-mark slot 0 and run the pass off-thread via `refreshes_coming`.
-        crate::descriptor::create_cbv(null, &cbv, handle0);
+        crate::descriptor::create_placed_srv(null, &resource, &srv, handle0);
         let aside_list = host.new_list().unwrap();
         aside_list.defer_fill(fill_dst.as_mut_ptr(), src.as_ptr(), src.len());
         let at = std::ptr::from_ref(heap) as usize;
@@ -8456,6 +8652,7 @@ mod draw_state_cache_tests {
                             heap,
                             h,
                             1,
+                            false,
                             false,
                             Some(vec![(0, 0)]),
                             true,
@@ -8475,6 +8672,19 @@ mod draw_state_cache_tests {
         let aside_steps = aside_list.debug_steps();
         assert_eq!(aside_steps, inline_steps);
         assert!(aside_steps.iter().any(|&(k, id, _, _)| k == 1 && id == shadow.id()));
+
+        if crate::pages::enabled() {
+            // Same frame and identical descriptors, but a legacy draw on
+            // a new list can follow a paged shader that wrote the bytes.
+            host_heap.begin_buffer_frame(crate::frame::current());
+            host_heap.take_changed_with_keys();
+            let mut state = State::default();
+            state.set_heaps(&[heap_obj]);
+            let legacy = host.new_list().unwrap();
+            assert_eq!(state.heap_buffers(&legacy, true), Some(gpu));
+            legacy.close();
+            assert!(legacy.debug_steps().iter().any(|&(kind, id, _, _)| kind == 1 && id == shadow.id()));
+        }
 
         crate::shadow::unregister(buf_addr as usize, buf_addr);
     }

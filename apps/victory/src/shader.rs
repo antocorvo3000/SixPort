@@ -445,3 +445,758 @@ fn run_dxc_dumpbin(dxc: &std::path::Path, dxil: &[u8]) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use victory_shader::gfx10::Encoding;
+
+    /// Run with VICTORY_PAGE_LOTS=1, VICTORY_SHADER_PAGES=1 and VICTORY_SHADER_CENSUS=1.
+    #[test]
+    #[ignore = "reads the title's shader archive"]
+    fn shaders_rpf_page_table_census() {
+        use victory_shader::emit::{census, shader_pages_enabled, translate};
+
+        assert!(shader_pages_enabled() && census::enabled());
+        let path = std::env::var_os("VICTORY_SHADERS_RPF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"F:\GTA6.Xbox.v1.0.2.1\shaders.rpf"));
+        let data = std::fs::read(path).expect("read shader archive");
+        let mut seen = HashSet::new();
+        let mut totals = [[0u32; 3]; census::PAGE_ACCESS_KINDS.len()];
+        let mut stages = BTreeMap::<_, usize>::new();
+        let (mut attempted, mut legacy, mut failed) = (0, 0, 0);
+        for source in sources(&data) {
+            let Some(bytes) = source.bytes() else {
+                continue;
+            };
+            let Ok(container) = Container::parse(&bytes) else {
+                continue;
+            };
+            let Some(dxil) = container.part(FourCC::DXIL) else {
+                continue;
+            };
+            if !seen.insert(blake3::hash(dxil.data)) || !(seen.len() - 1).is_multiple_of(509) {
+                continue;
+            }
+            attempted += 1;
+            let Ok(shader) = translate(&bytes) else {
+                failed += 1;
+                let _ = census::take(&[]);
+                continue;
+            };
+            let ops = census::take(&shader.dxil);
+            if !shader.paged {
+                legacy += 1;
+                continue;
+            }
+            *stages.entry(shader.stage).or_default() += 1;
+            let ops = ops.expect("census for translated DXIL").page_ops;
+            for (total, counts) in totals.iter_mut().zip(ops) {
+                for (sum, n) in total.iter_mut().zip(counts) {
+                    *sum += n;
+                }
+            }
+        }
+        println!("attempted={attempted} legacy={legacy} failed={failed} paged={stages:?}");
+        for (kind, [directory, entries, data]) in census::PAGE_ACCESS_KINDS.iter().zip(totals) {
+            println!("{kind}: directory={directory} level2={entries} data={data}");
+        }
+        assert!(totals.iter().any(|&[_, _, data]| data != 0));
+    }
+
+    #[derive(Default)]
+    struct Census {
+        sources: usize,
+        corrupt_records: usize,
+        containers: usize,
+        with_dxil: usize,
+        duplicate_dxil: usize,
+        unique_dxil: usize,
+        native_errors: usize,
+        programs: usize,
+        duplicate_code: usize,
+        decoded: usize,
+        decode_errors: usize,
+        total_instructions: usize,
+        stages: BTreeMap<HwStage, usize>,
+        // Opcode histograms by category
+        mubuf_load: BTreeMap<String, usize>,
+        mubuf_store: BTreeMap<String, usize>,
+        mubuf_atomic32: BTreeMap<String, usize>,
+        mubuf_atomic64: BTreeMap<String, usize>,
+        mubuf_other: BTreeMap<String, usize>,
+        mtbuf: BTreeMap<String, usize>,
+        smem_s_load: BTreeMap<String, usize>,
+        smem_s_buffer_load: BTreeMap<String, usize>,
+        smem_other: BTreeMap<String, usize>,
+        mimg: BTreeMap<String, usize>,
+        flat: BTreeMap<String, usize>,
+        global: BTreeMap<String, usize>,
+        scratch: BTreeMap<String, usize>,
+        // Program-level classifications (vector buffer = MUBUF load/store/atomic + MTBUF)
+        vec_buf_only: usize,
+        vec_buf_and_tex: usize,
+        tex_only_no_vec_buf: usize,
+        neither_vec_buf_nor_tex: usize,
+        // Program-level classifications (any buffer = vector buffer or s_buffer_load)
+        any_buf_only: usize,
+        any_buf_and_tex: usize,
+        tex_only_no_any_buf: usize,
+        neither_any_buf_nor_tex: usize,
+        with_s_load: usize,
+        with_s_buffer_load: usize,
+        with_flat: usize,
+        with_global: usize,
+        with_scratch: usize,
+        top_programs: Vec<ProgramStats>,
+    }
+
+    #[derive(Clone)]
+    struct ProgramStats {
+        hash: String,
+        label: String,
+        stage: HwStage,
+        instructions: usize,
+        buf_load: usize,
+        buf_store: usize,
+        tbuffer: usize,
+        buf_atomic32: usize,
+        buf_atomic64: usize,
+        s_load: usize,
+        s_buffer_load: usize,
+        mimg: usize,
+        flat: usize,
+        global: usize,
+        scratch: usize,
+    }
+
+    impl ProgramStats {
+        fn vec_buf(&self) -> usize {
+            self.buf_load + self.buf_store + self.tbuffer + self.buf_atomic32 + self.buf_atomic64
+        }
+    }
+
+    fn op_label(inst: &Instruction) -> String {
+        match inst.name() {
+            Some(n) => n.to_owned(),
+            None => format!("<{:?} {:#x}>", inst.encoding, inst.opcode),
+        }
+    }
+
+    fn bump(map: &mut BTreeMap<String, usize>, key: String) {
+        *map.entry(key).or_default() += 1;
+    }
+
+    fn sum_map(map: &BTreeMap<String, usize>) -> usize {
+        map.values().sum()
+    }
+
+    fn print_histogram(title: &str, map: &BTreeMap<String, usize>) {
+        println!("{title}: {} total", sum_map(map));
+        let mut items: Vec<_> = map.iter().collect();
+        items.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (op, count) in items {
+            println!("  {count:>10}  {op}");
+        }
+    }
+
+    /// Reads `F:\GTA6.Xbox.v1.0.2.1\shaders.rpf` read-only, decodes every unique
+    /// native GFX10 program without translating to DXIL or writing any cache,
+    /// and prints a memory-instruction census.
+    ///
+    /// Run with:
+    /// `cargo test -p victory -- shader::tests::shaders_rpf_memory_census --ignored --nocapture`
+    #[test]
+    #[ignore = "reads F:\\GTA6.Xbox.v1.0.2.1\\shaders.rpf"]
+    fn shaders_rpf_memory_census() {
+        let path = std::env::var_os("VICTORY_SHADERS_RPF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"F:\GTA6.Xbox.v1.0.2.1\shaders.rpf"));
+        let data = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+
+        let mut c = Census::default();
+        let mut seen_dxil = HashSet::new();
+        let mut seen_code = HashSet::new();
+
+        for source in sources(&data) {
+            c.sources += 1;
+            let label = source.label();
+            let Some(bytes) = source.bytes() else {
+                c.corrupt_records += 1;
+                continue;
+            };
+            let Ok(container) = Container::parse(&bytes) else {
+                continue;
+            };
+            c.containers += 1;
+            let Some(dxil) = container.part(FourCC::DXIL) else {
+                continue;
+            };
+            c.with_dxil += 1;
+            if !seen_dxil.insert(blake3::hash(dxil.data)) {
+                c.duplicate_dxil += 1;
+                continue;
+            }
+            c.unique_dxil += 1;
+            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+            let programs = match native_programs(dxil.data) {
+                Ok(p) => p,
+                Err(_) => {
+                    c.native_errors += 1;
+                    continue;
+                }
+            };
+            for n in programs {
+                c.programs += 1;
+                *c.stages.entry(n.stage).or_default() += 1;
+                if !seen_code.insert(blake3::hash(&n.code)) {
+                    c.duplicate_code += 1;
+                }
+                let insts = match gfx10::decode(&n.code) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        c.decode_errors += 1;
+                        continue;
+                    }
+                };
+                c.decoded += 1;
+                c.total_instructions += insts.len();
+
+                let mut ps = ProgramStats {
+                    hash: hash.clone(),
+                    label: label.clone(),
+                    stage: n.stage,
+                    instructions: insts.len(),
+                    buf_load: 0,
+                    buf_store: 0,
+                    tbuffer: 0,
+                    buf_atomic32: 0,
+                    buf_atomic64: 0,
+                    s_load: 0,
+                    s_buffer_load: 0,
+                    mimg: 0,
+                    flat: 0,
+                    global: 0,
+                    scratch: 0,
+                };
+
+                for inst in &insts {
+                    let name = inst.name();
+                    let label_op = op_label(inst);
+                    match inst.encoding {
+                        Encoding::Mubuf => match name {
+                            Some(op) if op.starts_with("buffer_load_") => {
+                                ps.buf_load += 1;
+                                bump(&mut c.mubuf_load, label_op);
+                            }
+                            Some(op) if op.starts_with("buffer_store_") => {
+                                ps.buf_store += 1;
+                                bump(&mut c.mubuf_store, label_op);
+                            }
+                            Some(op) if op.starts_with("buffer_atomic_") && op.ends_with("_x2") => {
+                                ps.buf_atomic64 += 1;
+                                bump(&mut c.mubuf_atomic64, label_op);
+                            }
+                            Some(op) if op.starts_with("buffer_atomic_") => {
+                                ps.buf_atomic32 += 1;
+                                bump(&mut c.mubuf_atomic32, label_op);
+                            }
+                            _ => bump(&mut c.mubuf_other, label_op),
+                        },
+                        Encoding::Mtbuf => {
+                            ps.tbuffer += 1;
+                            bump(&mut c.mtbuf, label_op);
+                        }
+                        Encoding::Smem => match name {
+                            Some(op) if op.starts_with("s_load_") => {
+                                ps.s_load += 1;
+                                bump(&mut c.smem_s_load, label_op);
+                            }
+                            Some(op) if op.starts_with("s_buffer_load_") => {
+                                ps.s_buffer_load += 1;
+                                bump(&mut c.smem_s_buffer_load, label_op);
+                            }
+                            _ => bump(&mut c.smem_other, label_op),
+                        },
+                        Encoding::Mimg => {
+                            ps.mimg += 1;
+                            bump(&mut c.mimg, label_op);
+                        }
+                        Encoding::Flat => {
+                            ps.flat += 1;
+                            bump(&mut c.flat, label_op);
+                        }
+                        Encoding::Global => {
+                            ps.global += 1;
+                            bump(&mut c.global, label_op);
+                        }
+                        Encoding::Scratch => {
+                            ps.scratch += 1;
+                            bump(&mut c.scratch, label_op);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let has_vec_buf = ps.vec_buf() > 0;
+                let has_any_buf = has_vec_buf || ps.s_buffer_load > 0;
+                let has_tex = ps.mimg > 0;
+
+                match (has_vec_buf, has_tex) {
+                    (true, false) => c.vec_buf_only += 1,
+                    (true, true) => c.vec_buf_and_tex += 1,
+                    (false, true) => c.tex_only_no_vec_buf += 1,
+                    (false, false) => c.neither_vec_buf_nor_tex += 1,
+                }
+                match (has_any_buf, has_tex) {
+                    (true, false) => c.any_buf_only += 1,
+                    (true, true) => c.any_buf_and_tex += 1,
+                    (false, true) => c.tex_only_no_any_buf += 1,
+                    (false, false) => c.neither_any_buf_nor_tex += 1,
+                }
+                c.with_s_load += usize::from(ps.s_load > 0);
+                c.with_s_buffer_load += usize::from(ps.s_buffer_load > 0);
+                c.with_flat += usize::from(ps.flat > 0);
+                c.with_global += usize::from(ps.global > 0);
+                c.with_scratch += usize::from(ps.scratch > 0);
+
+                c.top_programs.push(ps);
+            }
+        }
+
+        println!("=== shaders.rpf memory census ({}) ===", path.display());
+        println!(
+            "sources={} corrupt={} containers={} with_dxil={} dup_dxil={} unique_dxil={} native_err={}",
+            c.sources,
+            c.corrupt_records,
+            c.containers,
+            c.with_dxil,
+            c.duplicate_dxil,
+            c.unique_dxil,
+            c.native_errors
+        );
+        println!(
+            "programs={} dup_code={} decoded={} decode_err={} instructions={}",
+            c.programs, c.duplicate_code, c.decoded, c.decode_errors, c.total_instructions
+        );
+        println!("stages: {:?}", c.stages);
+        println!();
+
+        let vec_buf_total = sum_map(&c.mubuf_load)
+            + sum_map(&c.mubuf_store)
+            + sum_map(&c.mtbuf)
+            + sum_map(&c.mubuf_atomic32)
+            + sum_map(&c.mubuf_atomic64);
+        println!("VECTOR BUFFER ACCESSES TOTAL: {vec_buf_total}");
+        print_histogram("  buffer_load (MUBUF)", &c.mubuf_load);
+        print_histogram("  buffer_store (MUBUF)", &c.mubuf_store);
+        print_histogram("  tbuffer (MTBUF typed)", &c.mtbuf);
+        print_histogram("  buffer_atomic 32-bit (MUBUF)", &c.mubuf_atomic32);
+        print_histogram("  buffer_atomic 64-bit (MUBUF *_x2)", &c.mubuf_atomic64);
+        if !c.mubuf_other.is_empty() {
+            print_histogram("  MUBUF other", &c.mubuf_other);
+        }
+        println!();
+
+        println!(
+            "SCALAR MEMORY LOADS TOTAL: {}",
+            sum_map(&c.smem_s_load) + sum_map(&c.smem_s_buffer_load)
+        );
+        print_histogram("  s_load", &c.smem_s_load);
+        print_histogram("  s_buffer_load", &c.smem_s_buffer_load);
+        if !c.smem_other.is_empty() {
+            print_histogram("  SMEM other", &c.smem_other);
+        }
+        println!();
+
+        print_histogram("IMAGE / TEXTURE (MIMG)", &c.mimg);
+        println!();
+
+        print_histogram("FLAT", &c.flat);
+        print_histogram("GLOBAL", &c.global);
+        print_histogram("SCRATCH", &c.scratch);
+        println!();
+
+        println!("PROGRAM MIX (over {} decoded programs):", c.decoded);
+        println!("  Vector buffers (MUBUF data / MTBUF) vs textures (MIMG):");
+        println!("    only vector buffers : {}", c.vec_buf_only);
+        println!("    vector buffers + tex: {}", c.vec_buf_and_tex);
+        println!("    only textures       : {}", c.tex_only_no_vec_buf);
+        println!("    neither             : {}", c.neither_vec_buf_nor_tex);
+        println!("  Any buffers (vector buffers or s_buffer_load) vs textures (MIMG):");
+        println!("    only buffers        : {}", c.any_buf_only);
+        println!("    buffers + textures  : {}", c.any_buf_and_tex);
+        println!("    only textures       : {}", c.tex_only_no_any_buf);
+        println!("    neither             : {}", c.neither_any_buf_nor_tex);
+        println!(
+            "  Programs with: s_load={} s_buffer_load={} flat={} global={} scratch={}",
+            c.with_s_load, c.with_s_buffer_load, c.with_flat, c.with_global, c.with_scratch
+        );
+        println!();
+
+        c.top_programs.sort_by(|a, b| {
+            b.vec_buf()
+                .cmp(&a.vec_buf())
+                .then_with(|| b.s_buffer_load.cmp(&a.s_buffer_load))
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+        println!("TOP 20 PROGRAMS BY VECTOR BUFFER ACCESSES:");
+        println!(
+            "  {:>2}  {:<16}  {:<3}  {:>6}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  label",
+            "#", "hash", "stg", "vecbuf", "bload", "bstor", "tbuf", "bat32", "bat64", "sbuf", "sload", "mimg", "insts"
+        );
+        for (idx, p) in c.top_programs.iter().take(20).enumerate() {
+            println!(
+                "  {:>2}  {:<16}  {:?}   {:>6}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {:>5}  {}",
+                idx + 1,
+                p.hash,
+                p.stage,
+                p.vec_buf(),
+                p.buf_load,
+                p.buf_store,
+                p.tbuffer,
+                p.buf_atomic32,
+                p.buf_atomic64,
+                p.s_buffer_load,
+                p.s_load,
+                p.mimg,
+                p.instructions,
+                p.label
+            );
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct StageOutcome {
+        paged: usize,
+        legacy: usize,
+        failed_both: usize,
+    }
+
+    impl StageOutcome {
+        fn total(self) -> usize {
+            self.paged + self.legacy + self.failed_both
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            if prev.as_deref() != Some(std::ffi::OsStr::new(value)) {
+                // SAFETY: called on the test thread before spawning worker threads.
+                unsafe { std::env::set_var(key, value) };
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if std::env::var_os(self.key).as_deref() != self.prev.as_deref() {
+                // SAFETY: worker threads have joined before this guard is dropped.
+                unsafe {
+                    match &self.prev {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn refusal_reason(err: &ShaderError) -> String {
+        match err {
+            ShaderError::Unsupported { what, .. } => format!("{what} is not supported"),
+            ShaderError::Isa { reason, .. } => (*reason).to_owned(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Reads `F:\GTA6.Xbox.v1.0.2.1\shaders.rpf` read-only (no cache written),
+    /// runs `victory_shader::emit::translate` with `VICTORY_PAGE_LOTS=1` and
+    /// `VICTORY_SHADER_PAGES=1` in memory, and tallies paged translations,
+    /// legacy fallbacks (grouped by refusal reason), and dual failures.
+    ///
+    /// Run with:
+    /// `VICTORY_PAGE_LOTS=1 VICTORY_SHADER_PAGES=1 cargo test -p victory -- shader::tests::shaders_rpf_paged_coverage --ignored --nocapture`
+    #[test]
+    #[ignore = "reads F:\\GTA6.Xbox.v1.0.2.1\\shaders.rpf"]
+    fn shaders_rpf_paged_coverage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let started = std::time::Instant::now();
+        let _lot_guard = EnvGuard::set("VICTORY_PAGE_LOTS", "1");
+        let _page_guard = EnvGuard::set("VICTORY_SHADER_PAGES", "1");
+        assert!(
+            victory_shader::emit::shader_pages_enabled(),
+            "shader_pages_enabled() must be true"
+        );
+
+        let path = std::env::var_os("VICTORY_SHADERS_RPF")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"F:\GTA6.Xbox.v1.0.2.1\shaders.rpf"));
+        let data = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+
+        let mut sources_count = 0usize;
+        let mut corrupt_records = 0usize;
+        let mut containers = 0usize;
+        let mut with_dxil = 0usize;
+        let mut duplicate_dxil = 0usize;
+        let mut native_errors = 0usize;
+        let mut native_programs_total = 0usize;
+        let mut multi_program_containers = 0usize;
+        let mut native_stages: BTreeMap<HwStage, usize> = BTreeMap::new();
+        let mut seen_dxil = HashSet::new();
+        let mut jobs: Vec<(Vec<u8>, Option<HwStage>)> = Vec::new();
+
+        for source in sources(&data) {
+            sources_count += 1;
+            let Some(bytes) = source.bytes() else {
+                corrupt_records += 1;
+                continue;
+            };
+            let Ok(container) = Container::parse(&bytes) else {
+                continue;
+            };
+            containers += 1;
+            let Some(dxil) = container.part(FourCC::DXIL) else {
+                continue;
+            };
+            with_dxil += 1;
+            if !seen_dxil.insert(blake3::hash(dxil.data)) {
+                duplicate_dxil += 1;
+                continue;
+            }
+            let stage = match native_programs(dxil.data) {
+                Ok(programs) => {
+                    native_programs_total += programs.len();
+                    if programs.len() > 1 {
+                        multi_program_containers += 1;
+                    }
+                    for p in &programs {
+                        *native_stages.entry(p.stage).or_default() += 1;
+                    }
+                    programs
+                        .iter()
+                        .find(|p| {
+                            matches!(
+                                p.stage,
+                                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                            )
+                        })
+                        .or_else(|| programs.first())
+                        .map(|p| p.stage)
+                }
+                Err(_) => {
+                    native_errors += 1;
+                    None
+                }
+            };
+            jobs.push((bytes.into_owned(), stage));
+        }
+
+        let threads = std::env::var("VICTORY_COVERAGE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get().min(16)));
+
+        let next = AtomicUsize::new(0);
+        let done = AtomicUsize::new(0);
+        let total_jobs = jobs.len();
+        let merged_stages: Mutex<BTreeMap<Option<HwStage>, StageOutcome>> =
+            Mutex::new(BTreeMap::new());
+        let merged_refusals: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+        let merged_failed_both: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len().max(1)) {
+                s.spawn(|| {
+                    let mut local_stages: BTreeMap<Option<HwStage>, StageOutcome> = BTreeMap::new();
+                    let mut local_refusals: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut local_failed_both: BTreeMap<String, usize> = BTreeMap::new();
+
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((bytes, fallback_stage)) = jobs.get(idx) else {
+                            break;
+                        };
+                        match victory_shader::emit::translate_with_refusal(bytes) {
+                            (Ok(host), None) if host.paged => {
+                                local_stages.entry(Some(host.stage)).or_default().paged += 1;
+                            }
+                            (Ok(host), paged_err) => {
+                                local_stages.entry(Some(host.stage)).or_default().legacy += 1;
+                                let reason = paged_err.map_or_else(
+                                    || "<unexpected: legacy fallback without paged refusal>"
+                                        .to_owned(),
+                                    |err| refusal_reason(&err),
+                                );
+                                *local_refusals.entry(reason).or_default() += 1;
+                            }
+                            (Err(err), _) => {
+                                local_stages
+                                    .entry(*fallback_stage)
+                                    .or_default()
+                                    .failed_both += 1;
+                                *local_failed_both.entry(refusal_reason(&err)).or_default() += 1;
+                            }
+                        }
+                        let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if finished.is_multiple_of(2500) || finished == total_jobs {
+                            eprintln!(
+                                "paged coverage progress: {finished}/{total_jobs} ({:.1?})",
+                                started.elapsed()
+                            );
+                        }
+                    }
+
+                    let mut g_stages = merged_stages.lock().unwrap();
+                    for (k, v) in local_stages {
+                        let entry = g_stages.entry(k).or_default();
+                        entry.paged += v.paged;
+                        entry.legacy += v.legacy;
+                        entry.failed_both += v.failed_both;
+                    }
+                    let mut g_refusals = merged_refusals.lock().unwrap();
+                    for (k, v) in local_refusals {
+                        *g_refusals.entry(k).or_default() += v;
+                    }
+                    let mut g_failed = merged_failed_both.lock().unwrap();
+                    for (k, v) in local_failed_both {
+                        *g_failed.entry(k).or_default() += v;
+                    }
+                });
+            }
+        });
+
+        let elapsed = started.elapsed();
+        let stages = merged_stages.into_inner().unwrap();
+        let refusals = merged_refusals.into_inner().unwrap();
+        let failed_both = merged_failed_both.into_inner().unwrap();
+
+        let mut total = StageOutcome::default();
+        for v in stages.values() {
+            total.paged += v.paged;
+            total.legacy += v.legacy;
+            total.failed_both += v.failed_both;
+        }
+        let pct = |n: usize, d: usize| -> f64 {
+            if d == 0 {
+                0.0
+            } else {
+                100.0 * (n as f64) / (d as f64)
+            }
+        };
+
+        println!("=== shaders.rpf paged coverage ({}) ===", path.display());
+        println!(
+            "elapsed={:.2?} threads={} sources={} corrupt={} containers={} with_dxil={} dup_dxil={} unique_dxil={}",
+            elapsed,
+            threads,
+            sources_count,
+            corrupt_records,
+            containers,
+            with_dxil,
+            duplicate_dxil,
+            jobs.len()
+        );
+        println!(
+            "native_programs={} multi_program_containers={} native_errors={} native_stages={:?}",
+            native_programs_total, multi_program_containers, native_errors, native_stages
+        );
+        println!();
+        println!(
+            "TOTAL ({} unique DXIL containers): paged={} ({:.2}%)  fell_back_legacy={} ({:.2}%)  failed_both={} ({:.2}%)",
+            total.total(),
+            total.paged,
+            pct(total.paged, total.total()),
+            total.legacy,
+            pct(total.legacy, total.total()),
+            total.failed_both,
+            pct(total.failed_both, total.total()),
+        );
+        println!();
+        println!("PER STAGE:");
+        println!(
+            "  {:<6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>7}",
+            "stage", "total", "paged", "legacy", "failed", "paged%"
+        );
+        let reported_stages = [
+            HwStage::Vs,
+            HwStage::Ps,
+            HwStage::Cs,
+            HwStage::Ms,
+            HwStage::Gs,
+            HwStage::Es,
+        ];
+        for stg in reported_stages {
+            let s = stages.get(&Some(stg)).copied().unwrap_or_default();
+            println!(
+                "  {:<6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>6.2}%",
+                format!("{stg:?}"),
+                s.total(),
+                s.paged,
+                s.legacy,
+                s.failed_both,
+                pct(s.paged, s.total())
+            );
+        }
+        for (stg, s) in &stages {
+            if stg.is_none_or(|st| !reported_stages.contains(&st)) {
+                let name = stg.map_or_else(|| "None".to_owned(), |st| format!("{st:?}"));
+                println!(
+                    "  {:<6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>6.2}%",
+                    name,
+                    s.total(),
+                    s.paged,
+                    s.legacy,
+                    s.failed_both,
+                    pct(s.paged, s.total())
+                );
+            }
+        }
+        println!();
+
+        let mut sorted_refusals: Vec<_> = refusals.iter().collect();
+        sorted_refusals.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        println!(
+            "TOP 20 PAGED REFUSAL REASONS (across {} legacy fallbacks, {} distinct reasons):",
+            total.legacy,
+            sorted_refusals.len()
+        );
+        for (idx, (reason, count)) in sorted_refusals.iter().take(20).enumerate() {
+            println!(
+                "  {:>2}. {:>7} ({:>5.2}%)  {}",
+                idx + 1,
+                count,
+                pct(**count, total.legacy),
+                reason
+            );
+        }
+
+        if !failed_both.is_empty() {
+            println!();
+            let mut sorted_failed: Vec<_> = failed_both.iter().collect();
+            sorted_failed.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            println!(
+                "FAILED BOTH REASONS ({} total, {} distinct):",
+                total.failed_both,
+                sorted_failed.len()
+            );
+            for (idx, (reason, count)) in sorted_failed.iter().take(10).enumerate() {
+                println!("  {:>2}. {:>7}  {}", idx + 1, count, reason);
+            }
+        }
+    }
+}

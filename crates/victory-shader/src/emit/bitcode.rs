@@ -250,9 +250,15 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     census_category: Option<census::Category>,
     census_categories: HashMap<u32, census::Category>,
+    /// The directory and level-2 SRVs, updated only between submissions.
+    page_table_handles: [Option<V>; 2],
 }
 
 impl Module {
+    pub fn set_page_table_handles(&mut self, directory: V, entries: V) {
+        self.page_table_handles = [Some(directory), Some(entries)];
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

@@ -4958,6 +4958,7 @@ mod tests {
                     vec![0, 1, 2],
                     &[],
                     None,
+                    &crate::pages::Snapshot::default(),
                 );
             }
         }

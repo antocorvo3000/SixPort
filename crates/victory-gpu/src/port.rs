@@ -150,6 +150,16 @@ pub(crate) fn wanted(at: u64, len: u64, window: bool) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    let placed = place_for_now(start, len, window);
+    // The card reads and writes these bytes where they are: never a page
+    // copied to video memory (`crate::pages::vram`).
+    if placed.is_some() {
+        crate::pages::vram::note_written(start, len);
+    }
+    placed
+}
+
+fn place_for_now(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len, window) {
         return None;
     }

@@ -43,6 +43,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+pub mod pages;
+#[cfg(windows)]
 mod land;
 #[cfg(windows)]
 mod plaincopy;

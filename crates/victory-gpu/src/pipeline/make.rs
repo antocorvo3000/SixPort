@@ -29,6 +29,7 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Result<HostPipeline, FailReason>>,
+    legacy: OnceLock<Result<HostPipeline, FailReason>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     pub(crate) key: String,
@@ -67,6 +68,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            legacy: OnceLock::new(),
             used: AtomicBool::new(false),
             begun: OnceLock::new(),
         }
@@ -79,6 +81,13 @@ impl Pending {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    pub(super) fn legacy(&self) -> Option<&HostPipeline> {
+        self.legacy
+            .get_or_init(|| HostPipeline::try_new_variant(&self.key, &self.shaders, self.graphics.as_deref(), true))
+            .as_ref()
+            .ok()
     }
 }
 

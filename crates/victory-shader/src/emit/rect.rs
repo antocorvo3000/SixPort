@@ -484,6 +484,7 @@ mod tests {
             root_uavs: Vec::new(),
             written_root_uavs: Vec::new(),
             writes_guest_memory: false,
+            paged: false,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
         };

@@ -164,6 +164,56 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::copystat::recorded(started);
 }
 
+#[cfg(windows)]
+fn with_draw_state(
+    this: This,
+    compute: bool,
+    host_reads: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    if crate::pages::enabled() && !this.is_null() {
+        // SAFETY: this recording is owned by the calling thread.
+        let list = unsafe { &*this.cast::<List>() };
+        let Some(host) = list.host.as_ref() else { return };
+        let previous = host.memory_path();
+        if previous == crate::host::MemoryPath::Unset {
+            with_state(this, f);
+            return;
+        }
+        let (next, copies) = list.state.lock().unwrap_or_else(|e| e.into_inner()).draw_memory_path(compute);
+        if (previous.conflicts(next)
+            || (previous == crate::host::MemoryPath::PagedWrite && (host_reads || copies)))
+            && !cut_for_pages(this)
+        {
+            // SAFETY: a failed cut leaves the original recording in place.
+            let list = unsafe { &*this.cast::<List>() };
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).finish_draw_command();
+            return;
+        }
+        with_state(this, |host, state| {
+            f(host, state);
+            state.finish_draw_command();
+        });
+        return;
+    }
+    with_state(this, f);
+}
+
+#[cfg(windows)]
+fn copy_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if crate::pages::enabled()
+        && host_list_for_barriers(this)?.memory_path().paged()
+        && !cut_for_pages(this)
+    {
+        return None;
+    }
+    let list = host_list(this)?;
+    if crate::pages::enabled() {
+        list.record_memory_path(crate::host::MemoryPath::Legacy);
+    }
+    Some(list)
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -451,6 +501,27 @@ pub(crate) fn cut_list(this: This) -> bool {
     !list.earlier.is_empty() || !list.gate.is_empty()
 }
 
+/// Keeps the next command's CPU work after earlier GPU stores and copy-back.
+#[cfg(windows)]
+fn cut_for_pages(this: This) -> bool {
+    // SAFETY: the title owns this recording exclusively until it closes it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else { return false };
+    let Some(fresh) =
+        crate::host::card_clock::with_recording_sample(current.profile_sample(), fresh_list)
+    else {
+        tracing::error!("could not continue a command list at a shader memory boundary");
+        return false;
+    };
+    fresh.continue_after(current);
+    current.close();
+    let done = list.host.replace(fresh).expect("the list was open");
+    list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host: done });
+    let fresh = list.host.as_ref().expect("the list was just replaced");
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(fresh);
+    true
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
@@ -464,9 +535,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
 /// last.
-/// shortcut: a list the submission names a second time runs again only if
-/// it has one part and that part is in the entry being filled; otherwise
-/// the second naming is dropped (logged once).
+/// A list named twice can run again if all its parts are in the entry being
+/// filled and none waited for a memory value.
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     detach_parts_with(lists, crate::host::async_recycle_on())
@@ -475,16 +545,28 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 #[cfg(windows)]
 fn detach_parts_with(lists: &[This], async_recycle: bool) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut list_waits = match crate::queue::page_wait_split() {
+        Some(true) => waits_by_list(lists).into_iter(),
+        Some(false) => {
+            parts[0].0 = unmet_waits(lists);
+            Vec::new().into_iter()
+        }
+        None => Vec::new().into_iter(),
+    };
+    // The lists taken and the span of each repeatable recording in its entry.
+    struct Recording {
+        this: This,
+        repeat: Option<(usize, std::ops::Range<usize>)>,
+    }
+    let mut seen: Vec<Recording> = Vec::new();
     for &this in lists {
+        let legacy_waits = list_waits.next().unwrap_or_default();
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+        if let Some(recorded) = seen.iter().find(|r| r.this == this) {
+            match &recorded.repeat {
+                Some((entry, places)) if *entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -518,7 +600,10 @@ fn detach_parts_with(lists: &[This], async_recycle: bool) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
+        let repeatable = gate.is_empty() && legacy_waits.is_empty() && earlier.iter().all(|part| part.waits.is_empty())
+            && (earlier.is_empty() || crate::pages::enabled());
+        let entry = parts.len() - 1;
+        let first = parts[entry].1.len();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -540,7 +625,7 @@ fn detach_parts_with(lists: &[This], async_recycle: bool) -> Parts {
                 _state: state,
             },
         ));
-        let mut last = None;
+        pieces[0].0.extend(legacy_waits);
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -550,9 +635,9 @@ fn detach_parts_with(lists: &[This], async_recycle: bool) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            last = Some((entry, place));
         }
-        seen.push((this, if single { last } else { None }));
+        let repeat = repeatable.then(|| (entry, first..parts[entry].1.len()));
+        seen.push(Recording { this, repeat });
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -1104,7 +1189,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = copy_host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
@@ -1163,7 +1248,7 @@ fn translate_copy_subresource(
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
-        let Some(list) = host_list(this) else {
+        let Some(list) = copy_host_list(this) else {
             return;
         };
         let capture = crate::levels::copy_capture();
@@ -1321,7 +1406,7 @@ extern "system" fn copy_texture_region(
         const FOOTPRINT: u32 = 1;
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
-            (host_list(this), unsafe { dst.as_ref() }, unsafe {
+            (copy_host_list(this), unsafe { dst.as_ref() }, unsafe {
                 src.as_ref()
             })
         else {
@@ -1890,7 +1975,7 @@ fn execute_copy_memory(dst: u64, src: u64, len: usize, watch: bool) {
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if let Some(list) = copy_host_list(this)
         && dst != 0
         && src != 0
     {
@@ -2038,7 +2123,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_draw_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2193,19 +2278,19 @@ mod state {
     ) {
         let _t = crate::record_timing::Scope::begin(crate::record_timing::Stage::DrawCall);
         super::count_draw();
-        with_state(this, |list, s| {
+        with_draw_state(this, false, false, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _t = crate::record_timing::Scope::begin(crate::record_timing::Stage::DispatchCall);
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, None));
+        with_draw_state(this, true, false, |list, s| s.dispatch(list, x, y, z, None));
     }
     pub(super) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
         let _t = crate::record_timing::Scope::begin(crate::record_timing::Stage::DispatchCall);
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, Some(flags)));
+        with_draw_state(this, true, false, |list, s| s.dispatch(list, x, y, z, Some(flags)));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2216,7 +2301,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_draw_state(this, false, false, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2235,7 +2320,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_draw_state(this, false, false, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2247,11 +2332,15 @@ mod state {
     ) {
         let _t = crate::record_timing::Scope::begin(crate::record_timing::Stage::DrawCall);
         super::count_draw();
-        with_state(this, |list, s| {
+        with_draw_state(this, false, true, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "list/pages_tests.rs"]
+mod pages_tests;
 
 /// Without a host GPU every draw state call is ignored.
 #[cfg(not(windows))]
@@ -2327,7 +2416,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_draw_state(this, kind == DISPATCH, true, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {

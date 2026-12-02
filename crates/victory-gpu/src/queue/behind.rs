@@ -444,7 +444,7 @@ enum Job {
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
-    Run(SubmissionQueue, Vec<crate::list::Detached>, Vec<usize>),
+    Run(SubmissionQueue, Vec<crate::list::Detached>, Vec<usize>, crate::pages::Snapshot),
     /// Parts taken along with a submission (`crate::host::joins`): where they
     /// begin in the order, and the signals given behind them.
     Joined(
@@ -453,14 +453,15 @@ enum Job {
         Vec<usize>,
         Vec<usize>,
         Vec<(usize, u64)>,
+        crate::pages::Snapshot,
     ),
     /// A submission whose lists are being translated (`crate::list::thin`):
     /// what it is is known when they are.
-    Lists(SubmissionQueue, Recordings),
+    Lists(SubmissionQueue, Recordings, crate::pages::Snapshot),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: its layers and frame number.
-    Present(Vec<PresentLayer>, u64),
+    Present(Vec<PresentLayer>, u64, u64),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put
@@ -484,7 +485,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -494,11 +495,11 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, pages) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue, &lists);
+        let jobs = jobs_of(queue, &lists, &pages);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -592,6 +593,8 @@ impl Work for Job {
 }
 
 impl Job {
+    // Return the same job to the lane without allocating when it must run alone.
+    #[allow(clippy::result_large_err)]
     fn join_next(
         &mut self,
         next: Job,
@@ -603,10 +606,10 @@ impl Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => {
-                (1 + parts.len(), (&*lists, &*order), &signals[..])
+        let (count, lists, signals, pages) = match self {
+            Job::Run(_, lists, order, pages) => (1, (&*lists, &*order), &[][..], pages),
+            Job::Joined(_, lists, order, parts, signals, pages) => {
+                (1 + parts.len(), (&*lists, &*order), &signals[..], pages)
             }
             _ => return Err(next),
         };
@@ -628,11 +631,11 @@ impl Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order, next_pages) => {
                 // Hand off the preceding flight and its signals before
                 // preparing the next part. Keep taking along queue waits
                 // already satisfied by those signals in GPU order.
-                if signal_boundaries && !signals.is_empty() {
+                if (signal_boundaries && !signals.is_empty()) || !pages.same(next_pages) {
                     return Err(next);
                 }
                 let runs: Vec<&crate::host::HostList> =
@@ -647,10 +650,10 @@ impl Job {
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => {
-                (queue, lists, order, parts, signals)
+        let (queue, mut lists, mut order, mut parts, mut signals, pages) = match taken {
+            Job::Run(queue, lists, order, pages) => (queue, lists, order, Vec::new(), Vec::new(), pages),
+            Job::Joined(queue, lists, order, parts, signals, pages) => {
+                (queue, lists, order, parts, signals, pages)
             }
             other => {
                 *self = other;
@@ -659,7 +662,7 @@ impl Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
+            Job::Run(_, more, then, _) => {
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -668,7 +671,7 @@ impl Job {
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(queue, lists, order, parts, signals, pages);
         Ok(run)
     }
 
@@ -684,16 +687,16 @@ impl Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, pages) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue.address, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
-                    Some(host) => host.execute_ring_parts(lists, order, &[], Some(queue.ring)),
+                    Some(host) => host.execute_ring_parts(lists, order, &[], Some(queue.ring), &pages),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, pages) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue.address, || {
                     format!(
@@ -703,7 +706,7 @@ impl Job {
                     )
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_ring_parts(lists, order, &parts, Some(queue.ring)),
+                    Some(host) => host.execute_ring_parts(lists, order, &parts, Some(queue.ring), &pages),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
@@ -718,7 +721,8 @@ impl Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Present(mut layers, frame) => {
+            Job::Present(mut layers, frame, mapping_ns) => {
+                crate::pages::frame(frame, mapping_ns);
                 for layer in &mut layers {
                     // (Its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -921,7 +925,7 @@ pub(super) fn no_drain_here() {
 }
 
 /// A submission of `lists` to queue `this`.
-pub(super) fn submit(this: This, lists: &[This]) {
+pub(super) fn submit(this: This, lists: &[This], pages: crate::pages::Snapshot) {
     let queue = SubmissionQueue { address: this as usize, ring: super::queue(this).ring };
     if crate::list::thin_on() {
         let recordings = crate::list::thin::submitted(lists);
@@ -931,11 +935,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue.address, [Job::Lists(queue, recordings)]);
+        LANE.push(queue.address, [Job::Lists(queue, recordings, pages)]);
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(queue, lists);
+    let jobs = jobs_of(queue, lists, &pages);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
@@ -955,10 +959,10 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` to queue `this` is in the line.
-fn jobs_of(queue: SubmissionQueue, lists: &[This]) -> Vec<Job> {
+fn jobs_of(queue: SubmissionQueue, lists: &[This], pages: &crate::pages::Snapshot) -> Vec<Job> {
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
-    let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    let first = super::first_cut(lists);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue.address, || {
         let named: Vec<String> = lists
@@ -979,7 +983,7 @@ fn jobs_of(queue: SubmissionQueue, lists: &[This]) -> Vec<Job> {
         if order.is_empty() {
             crate::list::recycle(taken, &order);
         } else {
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.push(Job::Run(queue, taken, order, pages.clone()));
         }
     }
     if first < lists.len() {
@@ -988,7 +992,7 @@ fn jobs_of(queue: SubmissionQueue, lists: &[This]) -> Vec<Job> {
             if order.is_empty() {
                 crate::list::recycle(taken, &order);
             } else {
-                jobs.push(Job::Run(queue, taken, order));
+                jobs.push(Job::Run(queue, taken, order, pages.clone()));
             }
         }
     }
@@ -1015,10 +1019,10 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 
 /// A present on queue `this` of `layers`, each in the state the lists
 /// recorded so far leave it in.
-pub(super) fn present(this: This, layers: Vec<PresentLayer>, frame: u64) {
+pub(super) fn present(this: This, layers: Vec<PresentLayer>, frame: u64, mapping_ns: u64) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(layers, frame)]);
+    LANE.push(this as usize, [Job::Present(layers, frame, mapping_ns)]);
     let began = Instant::now();
     LANE.wait_presents(frames_most());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1070,7 +1074,7 @@ mod tests {
             address: 1,
             ring: super::super::Ring { kind: 0, console: None },
         };
-        let make_run = || Job::Run(queue, Vec::new(), Vec::new());
+        let make_run = || Job::Run(queue, Vec::new(), Vec::new(), crate::pages::Snapshot::default());
         for preserve in [false, true] {
             let fence = fence();
             let this = fence as This;
@@ -1079,7 +1083,7 @@ mod tests {
             assert!(matches!(first.join_next(Job::Wait(fence, 1), 4, 48, preserve), Ok(false)));
             let later = first.join_next(make_run(), 4, 48, preserve);
             assert!(matches!(later, Err(Job::Run(..)) if preserve) || matches!(later, Ok(true) if !preserve));
-            let Job::Joined(_, _, _, parts, signals) = first else {
+            let Job::Joined(_, _, _, parts, signals, _) = first else {
                 panic!("the first flight must carry its signal");
             };
             assert_eq!(parts.len(), usize::from(!preserve));

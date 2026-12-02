@@ -241,6 +241,11 @@ impl BufferPassShard {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    pub(crate) pages: Option<std::sync::Arc<crate::pages::Descriptors>>,
+    legacy_bind_frame: std::sync::atomic::AtomicU64,
+    legacy_buffer_pass_frame: std::sync::atomic::AtomicU64,
+    skipped_buffer_pass_frame: std::sync::atomic::AtomicU64,
+    pages_buffer_pass: Mutex<()>,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -1556,6 +1561,19 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    let (stride, raw, format) = buffer_view_desc(view)?;
+    Some(if stride > 0 {
+        stride
+    } else if raw {
+        1
+    } else {
+        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
+    })
+}
+
+/// A buffer view's structure stride, whether it is raw, and its host
+/// format; `None` if `view` is not a buffer view.
+fn buffer_view_desc(view: &View) -> Option<(u32, bool, DXGI_FORMAT)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
@@ -1566,7 +1584,7 @@ fn view_stride(view: &View) -> Option<u32> {
         _ => return None,
     };
     // SAFETY: buffer views' union members.
-    let (stride, raw, format) = unsafe {
+    Some(unsafe {
         if unordered {
             let d = uav_desc(words);
             let b = d.Anonymous.Buffer;
@@ -1576,13 +1594,6 @@ fn view_stride(view: &View) -> Option<u32> {
             let b = d.Anonymous.Buffer;
             (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format)
         }
-    };
-    Some(if stride > 0 {
-        stride
-    } else if raw {
-        1
-    } else {
-        crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes as u32)
     })
 }
 
@@ -1822,6 +1833,7 @@ impl HostHeap {
             }
         };
         let extra = if sampler { 0 } else { DYNAMIC };
+        let pages_slots = if !sampler && crate::pages::enabled() { crate::pages::SLOTS } else { 0 };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
@@ -1834,8 +1846,8 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let (heap, count, size) = if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            match make(count + extra + pages_slots) {
+                Ok(heap) => (heap, count, count + extra + pages_slots),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
@@ -1843,13 +1855,13 @@ impl HostHeap {
             }
         } else {
             let size = null + 1;
-            let fitted = if count + extra <= null {
+            let fitted = if count + extra + pages_slots <= null {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                null - extra - pages_slots
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -1895,8 +1907,13 @@ impl HostHeap {
             SLOT_SHARDS
         };
         let joined_apply = super::mirror_apply_joined();
-        let h = HostHeap {
+        let mut h = HostHeap {
             heap,
+            pages: None,
+            legacy_bind_frame: std::sync::atomic::AtomicU64::new(0),
+            legacy_buffer_pass_frame: std::sync::atomic::AtomicU64::new(0),
+            skipped_buffer_pass_frame: std::sync::atomic::AtomicU64::new(0),
+            pages_buffer_pass: Mutex::new(()),
             cpu,
             gpu,
             step,
@@ -1984,6 +2001,11 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        if pages_slots != 0 {
+            let base = size - u32::from(null != 0) - pages_slots;
+            h.pages = Some(crate::pages::reserve(&h.heap, cpu, step, base));
+            tracing::debug!(base = ?crate::pages::base(&h), "shader page table descriptor slots reserved");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -2174,6 +2196,33 @@ fn clear_and_count_bits(bits: &mut [u64], first: usize, n: usize) -> u32 {
 }
 
 impl HostHeap {
+    pub(crate) fn lock_pages_buffer_pass(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.pages_buffer_pass.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn note_legacy_bind(&self, frame: u64) {
+        self.legacy_bind_frame.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_legacy_buffer_pass(&self, frame: u64) {
+        self.legacy_buffer_pass_frame.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn needs_paged_buffer_pass(&self, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Keep prewarming a heap's whole-buffer pass for two frames after a
+        // legacy shader actually needed it. A fixed legacy table still
+        // prepares its own slots on every use.
+        let recent = |last: u64| last != 0 && frame.saturating_sub(last - 1) <= 2;
+        recent(self.legacy_bind_frame.load(Relaxed)) && recent(self.legacy_buffer_pass_frame.load(Relaxed))
+    }
+
+    pub(crate) fn note_skipped_buffer_pass(&self, frame: u64) {
+        if self.skipped_buffer_pass_frame.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed) <= frame {
+            crate::pages::skipped(crate::pages::Work::Heap, 1);
+        }
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -5395,6 +5444,105 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
         )),
         _ => None,
     }
+}
+
+/// The console's buffer descriptor of buffer view `view` (shader page
+/// tables, `VICTORY_SHADER_PAGES=1`), in the GFX10 layout:
+/// - dword 0: the base address's low 32 bits;
+/// - dword 1: its bits 32 to 47, the element stride from bit 16 (14 bits: a
+///   structured view's stride, a typed view's element bytes; 0 for raw views
+///   and constant buffers);
+/// - dword 2: the record count (elements when the stride is not 0, else
+///   bytes);
+/// - dword 3: the identity channel select, the data format from bit 12
+///   ([`gfx10_buffer_format`]; 32_FLOAT for raw and structured views and
+///   constant buffers, 0 (invalid) for a typed format the console has not),
+///   resource level 1 (bit 24), the bounds check from bit 28 (3, the byte
+///   offset against the record count, for a stride of 0; 1, the index
+///   against the record count, otherwise), type 0 (buffer).
+///
+/// Never 0 in dword 3, which slots of anything else hold. `None` for
+/// anything that is not a buffer view, or one whose numbers do not fit.
+pub(crate) fn buffer_descriptor(view: &View) -> Option<[u32; 4]> {
+    const FLOAT32: u32 = 22;
+    let (base, stride, records, format) = match view {
+        View::Constant(address, size) => (*address, 0, u64::from(*size), FLOAT32),
+        _ => {
+            let (base, bytes) = buffer_range(view)?;
+            let (structure, raw, format) = buffer_view_desc(view)?;
+            let (stride, format) = if raw {
+                (0, FLOAT32)
+            } else if structure > 0 {
+                (structure, FLOAT32)
+            } else {
+                let element = view_stride(view).filter(|&e| e > 0)?;
+                (element, gfx10_buffer_format(format.0 as u32).unwrap_or(0))
+            };
+            let records = if stride == 0 { bytes } else { bytes / u64::from(stride) };
+            (base, stride, records, format)
+        }
+    };
+    if base >> 48 != 0 || stride >> 14 != 0 {
+        return None;
+    }
+    let bounds = if stride == 0 { 3 } else { 1 };
+    Some([
+        base as u32,
+        (base >> 32) as u32 | stride << 16,
+        u32::try_from(records).ok()?,
+        0xFAC | format << 12 | 1 << 24 | bounds << 28,
+    ])
+}
+
+/// The GFX10 buffer data format (LLVM's `UfmtGFX10` numbers, as the
+/// translator's `buffer_format` reads them) of host format `format`, if the
+/// console has it.
+fn gfx10_buffer_format(format: u32) -> Option<u32> {
+    Some(match format {
+        2 => 77,  // R32G32B32A32_FLOAT
+        3 => 75,  // R32G32B32A32_UINT
+        4 => 76,  // R32G32B32A32_SINT
+        6 => 74,  // R32G32B32_FLOAT
+        7 => 72,  // R32G32B32_UINT
+        8 => 73,  // R32G32B32_SINT
+        10 => 71, // R16G16B16A16_FLOAT
+        11 => 65, // R16G16B16A16_UNORM
+        12 => 69, // R16G16B16A16_UINT
+        13 => 66, // R16G16B16A16_SNORM
+        14 => 70, // R16G16B16A16_SINT
+        16 => 64, // R32G32_FLOAT
+        17 => 62, // R32G32_UINT
+        18 => 63, // R32G32_SINT
+        24 => 50, // R10G10B10A2_UNORM
+        25 => 54, // R10G10B10A2_UINT
+        26 => 36, // R11G11B10_FLOAT
+        28 => 56, // R8G8B8A8_UNORM
+        30 => 60, // R8G8B8A8_UINT
+        31 => 57, // R8G8B8A8_SNORM
+        32 => 61, // R8G8B8A8_SINT
+        34 => 29, // R16G16_FLOAT
+        35 => 23, // R16G16_UNORM
+        36 => 27, // R16G16_UINT
+        37 => 24, // R16G16_SNORM
+        38 => 28, // R16G16_SINT
+        41 => 22, // R32_FLOAT
+        42 => 20, // R32_UINT
+        43 => 21, // R32_SINT
+        49 => 14, // R8G8_UNORM
+        50 => 18, // R8G8_UINT
+        51 => 15, // R8G8_SNORM
+        52 => 19, // R8G8_SINT
+        54 => 13, // R16_FLOAT
+        56 => 7,  // R16_UNORM
+        57 => 11, // R16_UINT
+        58 => 8,  // R16_SNORM
+        59 => 12, // R16_SINT
+        61 => 1,  // R8_UNORM
+        62 => 5,  // R8_UINT
+        63 => 2,  // R8_SNORM
+        64 => 6,  // R8_SINT
+        _ => return None,
+    })
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot

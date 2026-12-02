@@ -77,6 +77,8 @@ pub(crate) struct Shader {
     pub(crate) caches_radiance: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    legacy: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -144,6 +146,8 @@ impl Shader {
                 .any(|w| w == crate::ambient::RADIANCE_PROGRAM),
             #[cfg(windows)]
             translated: OnceLock::new(),
+            #[cfg(windows)]
+            legacy: OnceLock::new(),
         }
     }
 }
@@ -169,7 +173,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, false);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -204,10 +208,19 @@ impl Shader {
             })
             .as_ref()
     }
+
+    pub(crate) fn translated_for_pipeline(&self, legacy: bool) -> Option<&Translated> {
+        let translated = self.translated()?;
+        if legacy && translated.host.paged {
+            self.legacy.get_or_init(|| translate(&self.container, true).ok()).as_ref()
+        } else {
+            Some(translated)
+        }
+    }
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], legacy: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -216,7 +229,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if legacy {
+        victory_shader::emit::translate_legacy(container).map_err(|e| e.to_string())?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let compute_threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -486,6 +503,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+#[cfg(windows)]
+pub(crate) fn legacy_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    pipeline(this).host.legacy()
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -667,6 +689,18 @@ fn hand_out(
         out,
     )
     .0
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn page_test_pipeline(container: &[u8], legacy: bool) -> This {
+    let shader = Arc::new(Shader::new("compute", container));
+    let translated = translate(container, legacy).expect("translate test shader");
+    assert_eq!(translated.host.paged, !legacy);
+    assert!(shader.translated.set(Some(translated)).is_ok());
+    let mut result = std::ptr::null();
+    assert_eq!(hand_out(vec![shader], None, &PIPELINE_IIDS[0], &mut result), crate::object::S_OK);
+    assert!(make::now(&pipeline(result).host));
+    result
 }
 
 fn hand_out_inner(

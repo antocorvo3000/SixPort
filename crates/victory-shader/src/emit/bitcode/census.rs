@@ -50,6 +50,8 @@ pub struct Census {
     pub raw_payload_loads: u32,
     pub nonuniform_handles: u32,
     pub terminators: u32,
+    /// Emitted directory loads, level-2 loads, and data operations by access.
+    pub page_ops: [[u32; 3]; PAGE_ACCESS_KINDS.len()],
 }
 
 /// Lowering sites, in the order of the category counters.
@@ -72,12 +74,33 @@ pub(in crate::emit) enum Category {
     CbvComponent,
     RawPayload,
     LoopLimit,
+    PageDescriptor,
+    PageScalar,
+    PageScalarBuffer,
+    PageVectorLoad,
+    PageVectorStore,
+    PageTypedLoad,
+    PageTypedStore,
+    PageAtomic,
 }
 
-pub const CATEGORIES: [&str; Category::LoopLimit as usize + 1] = [
+pub const CATEGORIES: [&str; Category::PageAtomic as usize + 1] = [
     "descriptor", "user_data", "view_address", "memory_directory", "view_stride",
     "bounds", "waterfall", "scalar_alu", "wide_address", "exec", "lds",
     "image_format", "buffer_format", "cbv_component", "raw_payload", "loop_limit",
+    "page_descriptor", "page_scalar", "page_scalar_buffer", "page_vector_load",
+    "page_vector_store", "page_typed_load", "page_typed_store", "page_atomic",
+];
+
+pub const PAGE_ACCESS_KINDS: [&str; 8] = [
+    "descriptor",
+    "scalar",
+    "scalar buffer",
+    "vector load",
+    "vector store",
+    "typed load",
+    "typed store",
+    "atomic",
 ];
 
 impl Census {
@@ -256,9 +279,16 @@ impl Module {
                     None => self.census_categories.get(&i).copied(),
                 };
                 let mut raw = false;
+                let mut page_table = None;
                 if let Op::Call(f, args) = op {
                     let name = self.funcs[*f as usize].name.as_str();
                     raw = name.starts_with("dx.op.rawBufferLoad.");
+                    if raw && let Some(&handle) = args.get(1) {
+                        page_table = self
+                            .page_table_handles
+                            .iter()
+                            .position(|&h| h == Some(handle));
+                    }
                     if name == "dx.op.createHandleFromHeap"
                         && args.get(3).is_some_and(|&v| self.int_value(v) == Some(-1))
                     {
@@ -276,11 +306,22 @@ impl Module {
                 });
                 if raw {
                     c.raw_loads += 1;
-                    if !matches!(category, Some(Category::ViewAddress | Category::MemoryDirectory | Category::ViewStride)) {
+                    if page_table.is_none()
+                        && !matches!(
+                            category,
+                            Some(Category::ViewAddress | Category::MemoryDirectory | Category::ViewStride)
+                        )
+                    {
                         c.raw_payload_loads += 1;
                     }
                 }
                 if let Some(category) = category {
+                    if category as usize >= Category::PageDescriptor as usize
+                        && (raw || matches!(KINDS[at], "buffer_store" | "atomic"))
+                    {
+                        c.page_ops[category as usize - Category::PageDescriptor as usize]
+                            [page_table.unwrap_or(2)] += 1;
+                    }
                     // Static cost proxy. A branch-free ALU op is one unit.
                     let weight = match KINDS[at] {
                         "barrier" => 16,

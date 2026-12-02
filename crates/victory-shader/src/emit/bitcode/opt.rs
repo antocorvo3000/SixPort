@@ -1844,13 +1844,16 @@ impl Module {
         }
     }
 
-    /// Collects annotated handles for immutable host root-SRV metadata tables
-    /// (`SLOT_VIEW_ADDRESSES`, `SLOT_MEMORY`, `SLOT_STRIDES` in `ROOT_CBV_SPACE`).
-    fn host_table_handles(&self) -> Vec<V> {
+    /// Collects immutable table SRVs. Page-table slots never alias the UAVs
+    /// written by the shader, even when both use direct heap indexing.
+    fn immutable_table_handles(&self, host_tables: bool) -> Vec<V> {
         use crate::emit::shader::{
             ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES,
         };
-        let mut out = Vec::new();
+        let mut out: Vec<_> = self.page_table_handles.into_iter().flatten().collect();
+        if !host_tables {
+            return out;
+        }
         let Some(entry) = self.blocks.first() else {
             return out;
         };
@@ -1957,11 +1960,7 @@ impl Module {
         let barriers_on = extra & EXTRA_BARRIERS != 0;
         let use_kb = flags.narrow64_bits || flags.exact_lower;
         let mut effects = self.effects();
-        let host_handles = if flags.host_tables {
-            self.host_table_handles()
-        } else {
-            Vec::new()
-        };
+        let host_handles = self.immutable_table_handles(flags.host_tables);
         let ro_classes = if flags.readonly_loads {
             self.readonly_resource_classes(ctx)
         } else {
@@ -3088,11 +3087,7 @@ impl Module {
             return false;
         }
         let effects = self.effects();
-        let host_handles = if flags.host_tables {
-            self.host_table_handles()
-        } else {
-            Vec::new()
-        };
+        let host_handles = self.immutable_table_handles(flags.host_tables);
         let ro_classes = if flags.readonly_loads {
             self.readonly_resource_classes(ctx)
         } else {

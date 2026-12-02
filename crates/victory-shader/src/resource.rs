@@ -302,7 +302,15 @@ fn track_resources(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = match t.descriptor(inst, op, b) {
+                    Ok(source) => source,
+                    // Paging can use four numeric SGPRs directly, even when
+                    // they cannot be represented as a host heap slot.
+                    Err(_) if crate::emit::shader_pages() && matches!(inst.fields, Fields::Buffer { .. }) => {
+                        return Ok(());
+                    }
+                    Err(why) => return Err(fail(why)),
+                };
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.

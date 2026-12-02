@@ -6948,6 +6948,7 @@ fn handle_write_fault(at: usize) -> FaultResult {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     crate::vram_pages::ensure_cpu(at, len);
+    crate::pages::vram::cpu_wrote(at, len);
     realize(at, len);
     view_ahead_invalidate_with_aliases(at, len);
     crate::copyback::materialize_range(at, len, crate::copyback::AccessReason::KernelWrite);
@@ -7147,6 +7148,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::vram_pages::cpu_wrote(at, len);
+    crate::pages::vram::cpu_wrote(at, len);
     title_memory_written_with(at, len, pages, page_writes());
 }
 
@@ -7164,8 +7166,18 @@ pub fn page_notices_lean() -> bool {
 pub fn title_pages_written(ranges: &[(usize, usize)]) {
     for &(at, len) in ranges {
         crate::vram_pages::cpu_wrote(at, len);
+        crate::pages::vram::cpu_wrote(at, len);
     }
     title_pages_written_with(ranges, page_writes());
+}
+
+/// A completed paged shader store must invalidate legacy copies even
+/// when optional physical-write notifications are disabled.
+pub(crate) fn paged_writes(ranges: &[(usize, usize)]) {
+    for &(at, len) in ranges {
+        crate::vram_pages::cpu_wrote(at, len);
+    }
+    title_pages_written_with(ranges, page_writes() | 1);
 }
 
 fn title_pages_written_with(ranges: &[(usize, usize)], mode: u8) {
