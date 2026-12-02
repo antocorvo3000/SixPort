@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="SixPort logo" width="320">
+</p>
+
 # SixPort
 
 A Windows x64 compatibility layer that runs the Xbox Series build of Grand Theft Auto VI (1.0.2.1) on a PC. The

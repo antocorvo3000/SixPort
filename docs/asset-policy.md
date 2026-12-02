@@ -34,6 +34,10 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+`docs/logo.png` is the project's logo: the owner's own artwork, not taken
+from the game (owner's decision, 2026-12-02). It is an image, so it is listed
+in the same exceptions.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
