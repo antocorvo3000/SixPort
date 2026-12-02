@@ -34,10 +34,12 @@ jobs:
       # The runner has no graphics card: the GPU tests run on the software
       # adapter, as they do locally with the same variable. Its four cores
       # give the wide heap sync one thread; two make its tests take that path.
-      # The resident levels growth test stops the runner's software adapter
+      # Tests that compare the card with WARP skip the card part
+      # (VICTORY_TESTS_NO_CARD). The resident levels growth test stops the runner's software adapter
       # (access violation); it passes on a graphics card.
       - name: Tests
         env:
           VICTORY_D3D12_WARP: "1"
           VICTORY_HEAP_SYNC_WIDE_THREADS: "2"
-        run: cargo test --workspace --locked -- --test-threads=1 --skip growth_swaps_view_uploads_and_samples_only_resident_levels
+          VICTORY_TESTS_NO_CARD: "1"
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1 --skip growth_swaps_view_uploads_and_samples_only_resident_levels

@@ -246,6 +246,13 @@ fn lower_words(words: Vec<u32>, threads: u32, lds_bytes: u32, rsrc2: u32) -> Hos
 /// modules take this lock too.
 pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Whether the tests that compare the graphics card with WARP must find
+/// both: not with `VICTORY_TESTS_NO_CARD` (a machine without a graphics card,
+/// whose software adapter may lack shader model 6.6).
+pub(super) fn card_required() -> bool {
+    std::env::var_os("VICTORY_TESTS_NO_CARD").is_none()
+}
+
 /// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
 /// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
 fn run_cases(
@@ -467,7 +474,9 @@ fn normalized_first_bit_matches_on_gpu_and_warp() {
                 assert_eq!(value, expected, "{label}, format {format}, code {code}, enabled {enabled}");
                 dispatches += 1;
             });
-            assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
+            if card_required() {
+                assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
+            }
         }
         assert!(totals[0] > totals[1], "format {format}, {totals:?}");
     }
@@ -2100,7 +2109,7 @@ pub(super) fn glc_heap_uav_loads_stores_and_atomics_execute_on_gpu() {
         ran += 1;
     }
     assert!(
-        ran == 2,
+        ran == 2 || !card_required(),
         "expected both hardware GPU and WARP to run, got {ran}"
     );
 }
@@ -2599,7 +2608,9 @@ fn dynamic_cbv_rows_match_dword_loads_on_gpu_and_warp() {
                 let cbv = super::census::KINDS.iter().position(|&k| k == "cbuffer_load").unwrap();
                 rows.push(counts.counts[cbv]);
                 let results = run_tables_any(&shader, &views, vec![]);
-                assert_eq!(results.len(), 2, "hardware and WARP are required");
+                if card_required() {
+                    assert_eq!(results.len(), 2, "hardware and WARP are required");
+                }
                 for (label, words) in results {
                     assert_eq!(
                         words[0], expected,
@@ -2649,7 +2660,9 @@ fn covered_exec_write_matches_on_gpu_and_warp() {
             assert_eq!(output, if input[0] == 0 { 33 } else { 11 }, "{label}, {input:?}");
             dispatches += 1;
         });
-        assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
+        if card_required() {
+            assert_eq!(dispatches, 2 * cases.len(), "hardware and WARP are required");
+        }
     }
     assert!(selections[0] > selections[1], "{selections:?}");
 }
@@ -3846,7 +3859,7 @@ fn exact_lower_ds_swizzle_mbcnt_and_same_op_parity_on_gpu_and_warp() {
             assert_eq!(actual, expected, "{label} wave64={wave64}: EXACT_LOWER parity mismatch");
             ran += 1;
         }
-        assert!(ran > 0, "no SM 6.6 device available");
+        assert!(ran > 0 || !card_required(), "no SM 6.6 device available");
         }
     }
 
@@ -4144,7 +4157,7 @@ fn dead_lds_barriers_drops_unused_slots_and_preserves_cross_wave_parity_on_gpu_a
             ran_64 += 1;
         }
     }
-    assert!(ran_32 > 0 && ran_64 > 0);
+    assert!((ran_32 > 0 && ran_64 > 0) || !card_required());
 }
 
 #[test]

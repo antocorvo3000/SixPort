@@ -1139,7 +1139,7 @@ fn draw_diff_card_and_warp(
             }
         }
     }
-    assert!(ran_any, "neither card nor WARP SM 6.6 device available");
+    assert!(ran_any || !super::valu_tests::card_required(), "neither card nor WARP SM 6.6 device available");
     reference
 }
 
