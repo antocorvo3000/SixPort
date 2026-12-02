@@ -228,6 +228,9 @@ fn virtual_alloc(
         // caller's last byte can be in the next 64 KiB watch block.
         let start = if base.is_null() { at } else { base };
         on_commit(start as usize, size);
+        // Private memory the video-memory layer may serve (it returns at
+        // once while its switch is off).
+        victory_gpu::note_committed(start as usize, size);
     }
     // Reservations the title asked write-combined (`VICTORY_SKIP_WC_BACK`).
     if !at.is_null() && base.is_null() {
@@ -253,7 +256,7 @@ fn port_on() -> bool {
 
 /// Whether `Physical::touched` is kept: with the switch (and in tests).
 fn track_touched() -> bool {
-    port_on() || cfg!(test)
+    port_on() || cfg!(test) || victory_gpu::page_lots() > 0
 }
 
 /// The title's reservations for 32-bit graphics memory without commit:
@@ -331,11 +334,13 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
         {
             slice.index = have;
             owner.insert(have, other);
+            section.owners[have].store(other, Ordering::Relaxed);
         }
         if let Some(slice) = physical.pages.get_mut(number) {
             slice.index = want;
         }
         owner.insert(want, *number);
+        section.owners[want].store(*number, Ordering::Relaxed);
         moved += 1;
     }
     if moved > 0 {
@@ -348,6 +353,73 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
             not_fresh = ARRANGED[1].load(Ordering::Relaxed),
             "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
         );
+    }
+}
+
+/// Page lots: pages [`arrange_lots`] gave another slice, and the times a
+/// run broke on a slice that was not fresh.
+static ARRANGED_LOTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Page lots (`victory_gpu::page_lots`): before `pages` are mapped at
+/// `base`, their numbers are given the slices that carry on the run of the
+/// view just below `base` (with none there, of the first page's slice), so
+/// that what the title maps one after another lies one after another in a
+/// section and the card can place one buffer over it. Only fresh slices
+/// change hands (never mapped, written or resolved for a write:
+/// `Physical::touched`), which all read as zeros, so which slice a number
+/// names is not observable by the title. The run stops at the first page
+/// that cannot be given its slice.
+fn arrange_lots(physical: &mut Physical, base: usize, pages: &[usize]) {
+    let Some(first) = pages.first().and_then(|p| physical.pages.get(p)).cloned() else {
+        return;
+    };
+    let (section, start) = match base.checked_sub(PAGE).and_then(|below| physical.slice_at(below)) {
+        Some(s) if s.index + 1 < s.section.pages => (s.section.clone(), s.index + 1),
+        _ => (first.section.clone(), first.index),
+    };
+    let fresh = |physical: &Physical, id: usize, index: usize| !physical.touched.contains(&(id, index));
+    let mut moved = 0u64;
+    for (i, number) in pages.iter().enumerate() {
+        let want = start + i;
+        if want >= section.pages {
+            break;
+        }
+        let Some(have) = physical.pages.get(number).cloned() else {
+            break;
+        };
+        if Arc::ptr_eq(&have.section, &section) && have.index == want {
+            continue;
+        }
+        if !fresh(physical, have.section.id, have.index) || !fresh(physical, section.id, want) {
+            ARRANGED_LOTS[1].fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        // The number that has the wanted slice now takes this one's.
+        let other = section.owners[want].load(Ordering::Relaxed);
+        if other != *number
+            && let Some(slice) = physical.pages.get_mut(&other)
+            && Arc::ptr_eq(&slice.section, &section)
+            && slice.index == want
+        {
+            *slice = have.clone();
+            have.section.owners[have.index].store(other, Ordering::Relaxed);
+        }
+        physical.pages.insert(*number, Slice { section: section.clone(), index: want });
+        section.owners[want].store(*number, Ordering::Relaxed);
+        moved += 1;
+    }
+    if moved > 0 {
+        let all = ARRANGED_LOTS[0].fetch_add(moved, Ordering::Relaxed) + moved;
+        if all.is_power_of_two() || all < 64 {
+            tracing::info!(
+                at = format_args!("{base:#x}"),
+                pages = pages.len(),
+                moved,
+                all,
+                broke = ARRANGED_LOTS[1].load(Ordering::Relaxed),
+                "page lots: pages given the slices that carry on their run"
+            );
+        }
     }
 }
 
@@ -540,6 +612,11 @@ struct Section {
     id: usize,
     pages: usize,
     committed: Vec<AtomicU64>,
+    /// Made committed whole (`SEC_COMMIT`): no page needs committing.
+    whole: bool,
+    /// By slice index, the page number last given that slice (page lots'
+    /// [`arrange_lots`] keeps it; check it against `Physical::pages`).
+    owners: Vec<AtomicUsize>,
     /// A view of the whole section of our own, made at its first write and
     /// kept until the section goes ([`View::map`]); 0 until then.
     window: std::sync::OnceLock<usize>,
@@ -561,6 +638,8 @@ impl Section {
             id: NEXT_SECTION.fetch_add(1, Ordering::Relaxed),
             pages,
             committed,
+            whole: precommitted,
+            owners: (0..pages).map(|_| AtomicUsize::new(0)).collect(),
             window: std::sync::OnceLock::new(),
         }
     }
@@ -606,6 +685,8 @@ impl Section {
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // While the handle is still open, so a GPU-dirty page can be written back.
+        victory_gpu::note_section_freed(self.id);
         if let Some(&at) = self.window.get()
             && at != 0
         {
@@ -685,52 +766,87 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
+    // Under Wine a committed section is a sparse file, free until touched,
+    // and committing a reserved one page by page costs a wineserver request
+    // each that scans every range committed so far: commit it whole there.
+    // With page lots (`VICTORY_PAGE_LOTS`) committed whole too, so that the
+    // card can open it as one heap, and cut in sections the card opens
+    // (under 4 GiB: 4 GiB itself is refused); reserved again, in one
+    // section, if Windows refuses.
+    let create = |bytes: usize, whole: bool| {
+        // SAFETY: plain section creation.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | if whole { SEC_COMMIT } else { SEC_RESERVE },
+                (bytes as u64 >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        }
     };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    let lots = victory_gpu::page_lots() > 0 && !on_wine();
+    let mut sections: Vec<Arc<Section>> = Vec::new();
+    if lots {
+        let mut left = n;
+        while left > 0 {
+            let take = left.min(LOT_PAGES);
+            let handle = create(take * PAGE, true);
+            if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(n, %error, "page lots: the page pool could not be committed whole; reserved instead");
+                sections.clear();
+                break;
+            }
+            sections.push(Arc::new(Section::new(handle, take, true)));
+            left -= take;
+        }
+    }
+    if sections.is_empty() {
+        let handle = create(size, on_wine());
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push(Arc::new(Section::new(handle, n, on_wine())));
     }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section::new(handle, n, on_wine()));
+    for section in &sections {
+        // For the GPU side's in-place census: only a committed section can
+        // be opened as a host heap.
+        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, section.whole);
+    }
+    if lots && sections[0].whole {
+        tracing::info!(n, mb = size >> 20, sections = sections.len(), "page lots: the page pool made committed whole");
+    }
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, slice);
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+    let mut k = 0;
+    for section in &sections {
+        for index in 0..section.pages {
+            let number = first + k * FRAMES;
+            section.owners[index].store(number, Ordering::Relaxed);
+            physical.pages.insert(number, Slice { section: section.clone(), index });
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(k).write(number) };
+            k += 1;
+        }
     }
     1
 }
+
+/// Page lots: the most pages in one section (4000 MiB; the card opens a
+/// committed section as one heap only under 4 GiB).
+const LOT_PAGES: usize = 64_000;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
 /// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
@@ -742,10 +858,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
-    let mut physical = physical();
-    for i in 0..n {
-        // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+    let note = victory_gpu::switched_on();
+    let mut freed = Vec::new();
+    {
+        let mut physical = physical();
+        for i in 0..n {
+            // SAFETY: the title passes `n` page numbers.
+            let number = unsafe { *pages.add(i) };
+            if note {
+                if let Some(slice) = physical.pages.remove(&number) {
+                    freed.push((slice.section.id, slice.index as u64 * PAGE as u64));
+                }
+            } else {
+                physical.pages.remove(&number);
+            }
+        }
+    }
+    if note {
+        victory_gpu::note_pages_freed(&freed);
     }
     1
 }
@@ -1089,6 +1219,9 @@ fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *m
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     if port_on() {
         arrange(&mut physical, base, pages);
+    }
+    if victory_gpu::page_lots() > 0 {
+        arrange_lots(&mut physical, base, pages);
     }
     let mut same_page = 0u64;
     let mut unmap_map = 0u64;
@@ -1534,6 +1667,15 @@ fn show_view(base: usize, len: usize, slice: &Slice) -> bool {
 }
 
 fn note_gpu_view(base: usize, len: usize, slice: &Slice) {
+    // The map call itself, before the view census. The census can disagree
+    // with a range that crosses several views.
+    victory_gpu::note_mapped(
+        base,
+        len,
+        slice.section.id,
+        slice.section.handle as usize,
+        (slice.index * PAGE) as u64,
+    );
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_mapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -1552,8 +1694,8 @@ fn note_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
 }
 
 fn commit_slice(base: usize, slice: &Slice, pages: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+    if on_wine() || slice.section.whole {
+        return true; // committed whole (always under Wine)
     }
     let already = slice.section.count_committed(slice.index, pages);
     if already > 0 {
@@ -1874,6 +2016,8 @@ fn show_lazy(lazy: &mut BTreeMap<usize, Lazy>, base: usize) -> bool {
     // something else meanwhile, the address is not ours to split (a
     // placeholder split there would release that memory).
     if !reserved_whole(base, l.len) {
+        // The lazy view was noted; drop that. A map that was never noted is a no-op.
+        victory_gpu::note_unmapped(base, l.len);
         LAZY_N.fetch_sub(1, Ordering::Release);
         LAZY_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return false;

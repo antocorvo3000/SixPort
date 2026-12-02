@@ -636,6 +636,7 @@ struct ResolvedBuffer {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     gpu: u64,
     copy_gen: u64,
+    vram_gen: u64,
 }
 
 #[derive(Clone)]
@@ -645,6 +646,7 @@ struct RootShadow {
     unordered_ok: Option<bool>,
     refreshed: Option<(u64, u64)>,
     generation: u64,
+    vram_gen: u64,
 }
 
 struct ResolvedSlots([Option<ResolvedBuffer>; 32]);
@@ -1101,6 +1103,7 @@ struct RootSlot {
     generation: u64,
     index: Option<u32>,
     shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    vram_gen: u64,
 }
 
 impl RootSlot {
@@ -1867,13 +1870,15 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
+    let card = shadow.card_resource();
+    let buffer = card.as_ref().unwrap_or(&shadow.buffer);
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         if crate::memory::ray_memory()
-            && list.first_use(windows::core::Interface::as_raw(&shadow.buffer) as usize)
+            && list.first_use(windows::core::Interface::as_raw(buffer) as usize)
         {
-            list.keep(&shadow.buffer);
+            list.keep(buffer);
         }
         list.shadow_buffer_state(&shadow, crate::host::BUFFER_READ);
         return Some(gpu);
@@ -2032,29 +2037,41 @@ impl State {
         Some((p, builder))
     }
 
+    /// GPU address of the binding's start: the reserved resource plus the in-tile
+    /// offset when the pages are in video memory, otherwise the host copy.
+    fn buffer_gpu(shadow: &crate::shadow::Shadow) -> u64 {
+        shadow.gpu(shadow.start)
+    }
+
     fn cached_root_shadow(&mut self, address: u64) -> Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)> {
         let generation = if crate::memory::ray_memory() {
             crate::shadow::buffer_generation()
         } else {
             0
         };
+        let vram = crate::vram_pages::bind_generation();
         if let Some(entry) = self.root_shadows.get_mut(&address) {
             if crate::memory::ray_memory() && entry.generation != generation {
                 if let Some(shadow) = crate::shadow::find(address, 1)
                     && shadow.id() != entry.shadow.id()
                 {
-                    // SAFETY: a live buffer.
-                    entry.base_gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+                    entry.base_gpu = Self::buffer_gpu(&shadow);
                     entry.shadow = shadow;
                     entry.unordered_ok = None;
                     entry.refreshed = None;
+                    entry.vram_gen = vram;
                 }
                 entry.generation = generation;
             }
+            if entry.vram_gen != vram {
+                entry.base_gpu = Self::buffer_gpu(&entry.shadow);
+                entry.vram_gen = vram;
+                // The copy behind the address changed: refresh it again.
+                entry.refreshed = None;
+            }
         } else {
             let shadow = crate::shadow::find(address, 1)?;
-            // SAFETY: a live buffer.
-            let base_gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+            let base_gpu = Self::buffer_gpu(&shadow);
             self.root_shadows.insert(
                 address,
                 RootShadow {
@@ -2063,6 +2080,7 @@ impl State {
                     unordered_ok: None,
                     refreshed: None,
                     generation,
+                    vram_gen: vram,
                 },
             );
         }
@@ -2433,8 +2451,7 @@ impl State {
                         return ((entry.shadow.gpu(address) - entry.base_gpu) & 15) as u32;
                     }
                     crate::shadow::find(address, 1).map_or(0, |s| {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let base = s.gpu(s.start);
                         ((s.gpu(address) - base) & 15) as u32
                     })
                 }
@@ -2578,6 +2595,12 @@ impl State {
                         cached.shadow.refresh(list, v.address, u64::from(v.size));
                         cached.copy_gen = copy_gen;
                     }
+                    crate::vram_pages::sync_binding(&mut cached.vram_gen, || {
+                        // The binding moved (onto the card or back to the host
+                        // copy): what it moved to is brought up to date first.
+                        cached.shadow.refresh(list, v.address, u64::from(v.size));
+                        cached.gpu = cached.shadow.gpu(v.address);
+                    });
                     // After `bind`: a shader may have written the buffer before.
                     list.shadow_buffer_state(&cached.shadow, crate::host::BUFFER_READ);
                     cached.gpu
@@ -2594,6 +2617,7 @@ impl State {
                         shadow,
                         gpu,
                         copy_gen,
+                        vram_gen: crate::vram_pages::bind_generation(),
                     });
                     gpu
                 }
@@ -2637,6 +2661,12 @@ impl State {
                         cached.shadow.refresh(list, v.address, u64::from(v.size));
                         cached.copy_gen = copy_gen;
                     }
+                    crate::vram_pages::sync_binding(&mut cached.vram_gen, || {
+                        // The binding moved (onto the card or back to the host
+                        // copy): what it moved to is brought up to date first.
+                        cached.shadow.refresh(list, v.address, u64::from(v.size));
+                        cached.gpu = cached.shadow.gpu(v.address);
+                    });
                     list.shadow_buffer_state(&cached.shadow, crate::host::BUFFER_READ);
                     cached.gpu
                 } else {
@@ -2653,6 +2683,7 @@ impl State {
                         shadow,
                         gpu,
                         copy_gen,
+                        vram_gen: crate::vram_pages::bind_generation(),
                     });
                     gpu
                 }
@@ -3087,10 +3118,12 @@ impl State {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            let card = s.card_resource();
+            let buffer = card.as_ref().unwrap_or(&s.buffer);
             if crate::memory::ray_memory()
-                && list.first_use(windows::core::Interface::as_raw(&s.buffer) as usize)
+                && list.first_use(windows::core::Interface::as_raw(buffer) as usize)
             {
-                list.keep(&s.buffer);
+                list.keep(buffer);
             }
             // Bound for unordered access, written or not.
             list.shadow_buffer_state(s, crate::host::BUFFER_WRITE);
@@ -3137,11 +3170,12 @@ impl State {
             };
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
-            // SAFETY: a live buffer.
+            // The base is the binding start (reserved VA plus the in-tile offset).
             let base = if draw_state_cache() {
-                self.root_shadows.get(&a).map_or_else(|| unsafe { s.buffer.GetGPUVirtualAddress() }, |e| e.base_gpu)
+                let _ = self.cached_root_shadow(a);
+                self.root_shadows.get(&a).map(|e| e.base_gpu).unwrap_or_else(|| s.gpu(s.start))
             } else {
-                unsafe { s.buffer.GetGPUVirtualAddress() }
+                s.gpu(s.start)
             };
             let gpu = base + ((s.gpu(a) - base) & !15);
             if self.need_set_root_param(compute, param, BoundRoot::Uav(gpu)) {
@@ -3168,18 +3202,28 @@ impl State {
         let (index, shadow) = {
             let entry = self.root_uav_slots.entry(key).or_default();
             entry.resolve(|| address.and_then(find));
-            if let Some(index) = entry.index {
+            let mut rewrite = false;
+            crate::vram_pages::sync_binding(&mut entry.vram_gen, || rewrite = true);
+            if let Some(index) = entry.index.filter(|_| !rewrite) {
                 (index, address.zip(entry.shadow.clone()))
             } else {
                 let shadow = address.zip(entry.shadow.clone());
-                let Some(index) = host.dynamic(1) else {
-                    return false;
+                let index = if let Some(index) = entry.index {
+                    index
+                } else {
+                    let Some(index) = host.dynamic(1) else {
+                        return false;
+                    };
+                    self.dynamic.push((key.0, index, 1));
+                    entry.index = Some(index);
+                    index
                 };
-                self.dynamic.push((key.0, index, 1));
-                entry.index = Some(index);
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let card = s.card_resource();
+                    let buffer = card.as_ref().unwrap_or(&s.buffer);
+                    // SAFETY: a live buffer. Byte 0 of the reserved resource, so
+                    // the element includes the in-tile offset.
+                    let base = unsafe { buffer.GetGPUVirtualAddress() };
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -3187,7 +3231,7 @@ impl State {
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    host.raw_uav_at(index, buffer, offset - bias, s.left(*a).min(limit) + bias);
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -3243,27 +3287,36 @@ impl State {
         let (index, shadow) = {
             let entry = self.root_srv_slots.entry(key).or_default();
             entry.resolve(|| address.and_then(|a| crate::shadow::find(a, 1)));
-            if let Some(index) = entry.index {
+            let mut rewrite = false;
+            crate::vram_pages::sync_binding(&mut entry.vram_gen, || rewrite = true);
+            if let Some(index) = entry.index.filter(|_| !rewrite) {
                 (index, address.zip(entry.shadow.clone()))
             } else {
                 let shadow = address.zip(entry.shadow.clone());
-                let Some(index) = host.dynamic(1) else {
-                    return false;
+                let index = if let Some(index) = entry.index {
+                    index
+                } else {
+                    let Some(index) = host.dynamic(1) else {
+                        return false;
+                    };
+                    self.dynamic.push((key.0, index, 1));
+                    entry.index = Some(index);
+                    index
                 };
-                self.dynamic.push((key.0, index, 1));
-                entry.index = Some(index);
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let card = s.card_resource();
+                        let buffer = card.as_ref().unwrap_or(&s.buffer);
+                        // SAFETY: a live buffer. Byte 0 of the reserved resource.
+                        let base = unsafe { buffer.GetGPUVirtualAddress() };
                         let offset = s.gpu(*a) - base;
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at(index, buffer, offset - bias, s.left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at(index, buffer, offset, s.left(*a));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -3284,10 +3337,12 @@ impl State {
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
+            let card = s.card_resource();
+            let buffer = card.as_ref().unwrap_or(&s.buffer);
             if crate::memory::ray_memory()
-                && list.first_use(windows::core::Interface::as_raw(&s.buffer) as usize)
+                && list.first_use(windows::core::Interface::as_raw(buffer) as usize)
             {
-                list.keep(&s.buffer);
+                list.keep(buffer);
             }
             list.shadow_buffer_state(s, crate::host::BUFFER_READ);
         }
@@ -4802,6 +4857,8 @@ impl State {
         let _ = self.cached_root_shadow(address)?;
         let entry = self.root_shadows.get_mut(&address)?;
         let len = entry.shadow.left(address).min(if srv { limit } else { 1 << 16 });
+        let card = entry.shadow.card_resource();
+        let buffer = card.as_ref().unwrap_or(&entry.shadow.buffer);
         let gpu = entry.shadow.gpu(address);
         if srv || gpu % 256 == 0 {
             if entry.refreshed != Some((len, copy_gen)) {
@@ -4809,9 +4866,9 @@ impl State {
                 entry.refreshed = Some((len, copy_gen));
             }
             if crate::memory::ray_memory()
-                && list.first_use(windows::core::Interface::as_raw(&entry.shadow.buffer) as usize)
+                && list.first_use(windows::core::Interface::as_raw(buffer) as usize)
             {
-                list.keep(&entry.shadow.buffer);
+                list.keep(buffer);
             }
             list.shadow_buffer_state(&entry.shadow, crate::host::BUFFER_READ);
             return Some(gpu);
@@ -6786,6 +6843,8 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
+        let args_card = args.card_resource();
+        let args_buf = args_card.as_ref().unwrap_or(&args.buffer);
         let (id, offset) = (args.id(), args.offset(arguments));
         crate::indirect::batch::valid_offset(offset, kind)?;
         let place = |t: &mut crate::indirect::batch::Table| {
@@ -6805,7 +6864,7 @@ impl State {
         }
         self.batch = None;
         let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+            crate::indirect::open_batch(list, (id, args_buf), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.invalidate_root_params(true);
@@ -6986,6 +7045,8 @@ impl State {
         // buffer. Anything else ends the window: it uses the scratch buffer
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
+        let args_card = args.card_resource();
+        let args_buf = args_card.as_ref().unwrap_or(&args.buffer);
         let offset = args.offset(arguments);
         // A dispatch that may have more groups than the host runs in one
         // dimension, by a program that takes the number of its first group.
@@ -7061,15 +7122,18 @@ impl State {
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let count_card = counter.as_ref().and_then(|(s, _)| s.card_resource());
+                let count_arg = counter.as_ref().map(|(s, at)| {
+                    (count_card.as_ref().unwrap_or(&s.buffer), s.offset(*at))
+                });
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if parts.is_some() {
-                    crate::indirect::bound_split(list, (&args.buffer, offset))
+                    crate::indirect::bound_split(list, (args_buf, offset))
                 } else if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, (args_buf, offset), (kind, step, records))
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound(list, (args_buf, offset), count_arg, (kind, step, records))
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -7119,6 +7183,7 @@ impl State {
             list.shadow_buffer_state(s, crate::host::BUFFER_READ);
         }
         list.begin_pass(&p.tag);
+        let count_held = counter.as_ref().and_then(|(s, _)| s.card_resource());
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7146,7 +7211,7 @@ impl State {
                         max,
                         &bounded,
                         at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map(|(s, _)| count_held.as_ref().unwrap_or(&s.buffer)),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 });

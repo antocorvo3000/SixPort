@@ -1190,8 +1190,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if unlike(dst, src) {
                 return;
             }
-            // A source the title fills itself is uploaded first (upstream
-            // PR #671): a copy read whatever the host texture held.
+            // A source the title fills itself is uploaded first: a copy
+            // read whatever the host texture held.
             if crate::texture::title_written(from) {
                 match &from_copy {
                     Some(fc) => crate::texture::upload_copy(list, src, fc),

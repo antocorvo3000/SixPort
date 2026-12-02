@@ -375,6 +375,8 @@ pub(crate) struct HostHeap {
     pub(crate) ahead_check: Option<Box<ahead_check::AheadCheck>>,
     /// Exactness re-validation for `VICTORY_HEAP_AHEAD_FIX=1`.
     pub(crate) ahead_fix: Option<Box<ahead_fix::AheadFix>>,
+    /// Last binding generation applied to each host slot. Empty while the switch is off.
+    vram_slot_gen: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
 /// Re-queue `tabled` slots skipped by `heap_textures` when their deferred
@@ -1717,7 +1719,7 @@ pub(crate) fn probe_view_limit() {
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.
 /// 2^16 ran out in the world ("no free dynamic descriptor slots", run 11;
-/// upstream PR #336 takes 2^18). On a host heap capped at 1,000,000 views
+/// 2^18 is enough). On a host heap capped at 1,000,000 views
 /// (NVIDIA) these come out of the title's slots, whose highest seen is
 /// about 720,000: 2^17 left 868,000 of them, and ran out in the opening
 /// cutscene (a frame asks for up to 16,000 tables while the frame before
@@ -1973,6 +1975,7 @@ impl HostHeap {
             spanned: Slots::new(if quick_mirror && !sampler { count as usize } else { 0 }),
             ahead_check: ahead_check::AheadCheck::new(count),
             ahead_fix: ahead_fix::AheadFix::new(sampler, count),
+            vram_slot_gen: Mutex::new(std::collections::HashMap::new()),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3583,8 +3586,7 @@ impl HostHeap {
         }
         if let Some((i, generation)) = self.known_record(index, handle)
             && let Some(view) = view_at(i, generation)
-            && !(for_draw && self.quick_mirror
-                && crate::memory::ray_memory() && !self.buffer_owner_current(index, &view))
+            && !(for_draw && self.quick_mirror && self.buffer_backing_stale(index, &view))
         {
             return Some(view);
         }
@@ -4071,9 +4073,12 @@ impl HostHeap {
             });
         }
         for (n, shadow) in copies[..count as usize].iter().enumerate().skip(run.populated as usize) {
-            // SAFETY: the shadow owns the resource. Directory offsets are relative to resource byte zero.
-            let width = unsafe { shadow.buffer.GetDesc() }.Width;
-            self.raw_uav_at(run.base + 1 + n as u32, &shadow.buffer, 0, width);
+            // Directory offsets are relative to resource byte zero. An adopted
+            // buffer's byte zero is the tile start, so the width covers the in-tile offset.
+            let card = shadow.card_resource();
+            let resource = card.as_ref().unwrap_or(&shadow.buffer);
+            let width = shadow.card_width();
+            self.raw_uav_at(run.base + 1 + n as u32, resource, 0, width);
         }
         run.populated = run.populated.max(count);
         Some((run.base, count))
@@ -4655,7 +4660,7 @@ impl HostHeap {
                     return Opened::Done(None);
                 }
                 if let Some(view) = decode(i, generation)
-                    && !(for_draw && crate::memory::ray_memory() && !self.buffer_owner_current(index, &view))
+                    && !(for_draw && self.buffer_backing_stale(index, &view))
                 {
                     return Opened::Done(Some(view));
                 }
@@ -4820,8 +4825,7 @@ impl HostHeap {
         };
         let changed_owner = made[local] == key
             && for_draw
-            && crate::memory::ray_memory()
-            && !self.buffer_owner_current(index, &view);
+            && self.buffer_backing_stale(index, &view);
         if made[local] != key || changed_owner || rebuild {
             if !for_draw
                 && !rebuild
@@ -5114,6 +5118,34 @@ impl HostHeap {
         Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
     }
 
+    /// The slot's buffer view is stale: the ray-memory owner moved, or an adopted
+    /// binding was evicted. While the switch is off this is only the ray-memory check.
+    fn buffer_backing_stale(&self, index: u32, view: &View) -> bool {
+        if !crate::vram_pages::active() {
+            return crate::memory::ray_memory() && !self.buffer_owner_current(index, view);
+        }
+        let generation = crate::vram_pages::bind_generation();
+        if !crate::memory::ray_memory() {
+            let seen = self
+                .vram_slot_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&index)
+                .copied();
+            if seen == Some(generation) {
+                return false;
+            }
+        }
+        let stale = !self.buffer_owner_current(index, view);
+        if !stale {
+            self.vram_slot_gen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(index, generation);
+        }
+        stale
+    }
+
     pub(crate) fn buffer_owner_current(&self, index: u32, view: &View) -> bool {
         let buffer = match view {
             View::Placed(_, resource, _) => resource[0] == 1,
@@ -5132,7 +5164,9 @@ impl HostHeap {
         else {
             return false;
         };
-        if let Some(current) = self.shows(index, &shadow.buffer) {
+        let card = shadow.card_resource();
+        let shown = card.as_ref().unwrap_or(&shadow.buffer);
+        if let Some(current) = self.shows(index, shown) {
             return current;
         }
         // The previous owner may have forced a null SRV because its offset
@@ -5144,8 +5178,8 @@ impl HostHeap {
             _ => return true,
         };
         let mut desc = srv_desc(words);
-        // SAFETY: a live buffer.
-        let host_width = shadow.host_width();
+        // SAFETY: a live buffer. Width and offset follow the resource the slot shows.
+        let host_width = shadow.card_width();
         rebase_srv(&mut desc, shadow.offset(address), host_width).is_err()
     }
 
@@ -5645,8 +5679,7 @@ fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool, bool)> {
 /// as raw bytes at `element * stride + offset` (the stride from the
 /// used-resource entry, or from the table by heap slot for a buffer picked
 /// by index), and a raw read through a structured view gives zeros on
-/// NVIDIA (reported upstream with PR #193; structured reads through raw
-/// views were right there). So the host's view is raw whenever it can be:
+/// NVIDIA (structured reads through raw views were right there). So the host's view is raw whenever it can be:
 /// the bytes must start on 16 (the host's raw view alignment) and be whole
 /// dwords. A view that cannot stays structured.
 fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
@@ -5747,6 +5780,7 @@ fn buffer_srv(
     cache: bool,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    let _ = shadow.card_resource();
     let offset = shadow.offset(address);
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
@@ -5783,7 +5817,9 @@ fn buffer_srv(
     } else {
         write_buffer_srv(device, &shadow, offset, desc, at)?;
     }
-    Some(Some(shadow.buffer.clone()))
+    let card = shadow.card_resource();
+    let resource = card.as_ref().unwrap_or(&shadow.buffer);
+    Some(Some(resource.clone()))
 }
 
 /// Builds the descriptor against the selected copy. A cache hit names this
@@ -5796,7 +5832,9 @@ fn write_buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<()> {
     let element = element_size(&desc);
-    let width = shadow.host_width();
+    let card = shadow.card_resource();
+    let resource = card.as_ref().unwrap_or(&shadow.buffer);
+    let width = shadow.card_width();
     if let Err(err) = rebase_srv(&mut desc, offset, width) {
         match err {
             SrvError::Alignment => {
@@ -5827,7 +5865,7 @@ fn write_buffer_srv(
     // SAFETY: a live buffer and a slot of a view heap on this device.
     unsafe {
         let _driver = heap_apply_step(Stage::HeapApplyCreate);
-        device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at);
+        device.CreateShaderResourceView(resource, Some(&desc), at);
     };
     Some(())
 }
@@ -5952,6 +5990,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    let _ = shadow.card_resource();
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, own) = {
@@ -5979,8 +6018,10 @@ fn buffer_uav(
             None => (shadow, false),
         }
     };
+    let card = shadow.card_resource();
+    let resource = card.as_ref().unwrap_or(&shadow.buffer);
     // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    let flags = unsafe { resource.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
@@ -6019,7 +6060,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    let width = shadow.host_width();
+    let width = shadow.card_width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -6038,9 +6079,9 @@ fn buffer_uav(
     unsafe {
         let _driver = heap_apply_step(Stage::HeapApplyCreate);
         host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+            .CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(resource.clone()))
 }
 
 /// Whether the host device supports viewing a texture with `desc` as
@@ -6446,16 +6487,18 @@ fn make_checked(
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
+            let card = shadow.card_resource();
+            let resource = card.as_ref().unwrap_or(&shadow.buffer);
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
-                let raw = constant_raw_desc(&shadow.buffer, gpu, size)?;
-                // SAFETY: a slot of our heap; the range lies in the host resource.
+                let raw = constant_raw_desc(resource, gpu, size)?;
+                // SAFETY: a slot of our heap; the range lies in the resource the view names.
                 unsafe {
                     let _driver = heap_apply_step(Stage::HeapApplyCreate);
-                    device.CreateShaderResourceView(&shadow.buffer, Some(&raw), at);
+                    device.CreateShaderResourceView(resource, Some(&raw), at);
                 };
                 crate::port_cbv::raw_slot();
-                return Some(Some(shadow.buffer.clone()));
+                return Some(Some(resource.clone()));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -6473,7 +6516,7 @@ fn make_checked(
                 let _driver = heap_apply_step(Stage::HeapApplyCreate);
                 device.CreateConstantBufferView(Some(&desc), at);
             };
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(resource.clone()))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;

@@ -725,6 +725,11 @@ fn next_asking(j: &Journal) -> u64 {
     j.asked.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
+/// The journal's current asking, without starting another.
+pub(crate) fn asking_stamp() -> u64 {
+    journal().asked.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     if let Ok(j) = JOURNAL.try_read() {
         return j;
@@ -6942,6 +6947,7 @@ fn handle_write_fault(at: usize) -> FaultResult {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::vram_pages::ensure_cpu(at, len);
     realize(at, len);
     view_ahead_invalidate_with_aliases(at, len);
     crate::copyback::materialize_range(at, len, crate::copyback::AccessReason::KernelWrite);
@@ -7140,6 +7146,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    crate::vram_pages::cpu_wrote(at, len);
     title_memory_written_with(at, len, pages, page_writes());
 }
 
@@ -7155,6 +7162,9 @@ pub fn page_notices_lean() -> bool {
 /// pairs. Called after the page-table lock is released and before the
 /// request can complete. The guard and texture locks are taken separately.
 pub fn title_pages_written(ranges: &[(usize, usize)]) {
+    for &(at, len) in ranges {
+        crate::vram_pages::cpu_wrote(at, len);
+    }
     title_pages_written_with(ranges, page_writes());
 }
 
@@ -7635,6 +7645,7 @@ pub struct Reading(#[allow(dead_code)] Held<std::sync::RwLockReadGuard<'static, 
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
+    crate::vram_pages::ensure_cpu(at, len);
     if !by_range() {
         return Reading(Held::All(MAPPING.read().unwrap_or_else(|e| e.into_inner())));
     }
@@ -7757,6 +7768,7 @@ pub(crate) static REMAP_NOTES: [std::sync::atomic::AtomicU64; 3] = [const { std:
 
 fn title_memory_remapped_with(at: usize, len: usize, ready: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::vram_pages::note_unmapped(at, len);
     let began = std::time::Instant::now();
     struct Rest(std::time::Instant, u64);
     impl Drop for Rest {
@@ -8003,6 +8015,11 @@ fn install() {
         }
         let is_write = r.ExceptionInformation[0] == WRITE;
         let at = r.ExceptionInformation[1];
+        // One relaxed load when no video-memory page is guarded. Ahead of
+        // copy-back so a layer page is not treated as one of those.
+        if crate::vram_pages::faults_armed() && crate::vram_pages::on_fault(at, is_write) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if crate::copyback::on_page_fault(at, is_write) {
             if is_write {
                 let aliases = fault_aliases(at);

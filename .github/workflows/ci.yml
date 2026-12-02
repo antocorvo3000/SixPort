@@ -31,5 +31,9 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       # One test at a time: the GPU tests share one device and process-wide
       # switches, and in parallel they trip over each other.
+      # The runner has no graphics card: the GPU tests run on the software
+      # adapter, as they do locally with the same variable.
       - name: Tests
+        env:
+          VICTORY_D3D12_WARP: "1"
         run: cargo test --workspace --locked -- --test-threads=1

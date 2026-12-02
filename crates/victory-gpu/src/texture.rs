@@ -16,7 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 use crate::host::card_clock::Command;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,6 +37,29 @@ pub(crate) fn outline_fix() -> bool {
 
 static ALIAS_COPIES_RECOVERED: AtomicU64 = AtomicU64::new(0);
 static ALIAS_COPIES_RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// Title spans a texture samples, by start. A missed drop only causes an extra eager read-back.
+static SPANS: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// Replaces the span registered for `id`. `note_span(id, 0, 0)` removes it.
+pub(crate) fn note_span(id: usize, memory: usize, size: usize) {
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.retain(|_, span| span.1 != id);
+    if memory != 0 && size != 0 {
+        spans.insert(memory, (memory.saturating_add(size), id));
+    }
+}
+
+/// Whether a texture span overlaps `[at, at + len)`.
+pub(crate) fn covers(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let start = at as usize;
+    let end = start.saturating_add(len as usize);
+    let spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans.range(..end).any(|(span_start, (span_end, _))| *span_start < end && start < *span_end)
+}
 
 pub(crate) fn outline_copies() -> (u64, u64) {
     (ALIAS_COPIES_RECOVERED.load(Relaxed), ALIAS_COPIES_RECORDED.load(Relaxed))
@@ -3332,6 +3355,7 @@ fn staging_inner(
         }
         inner.memory = memory as usize;
         inner.size = resident_size as usize;
+        note_span(resource as usize, memory as usize, resident_size as usize);
         inner.on_demand = on_demand;
         inner.on_card = on_card.is_some();
         (inner.detiled, inner.uploaded_once && !inner.dirty)
@@ -4061,6 +4085,7 @@ mod title_memory_tests {
             inner.dirty = false;
             inner.memory = backing.as_ptr() as usize;
             inner.size = backing.len();
+            super::note_span(res as usize, backing.as_ptr() as usize, backing.len());
             inner.uploaded_hash = inner.last.hash;
             inner.last.asked = 123;
         }

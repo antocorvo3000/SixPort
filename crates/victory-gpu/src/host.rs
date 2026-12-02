@@ -808,6 +808,11 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The host if one already exists. Does not create a device.
+pub(crate) fn host_ready() -> Option<&'static Host> {
+    HOST.get().and_then(|slot| slot.as_ref())
+}
+
 /// Submissions the card has not finished: `submitted - done`.
 /// `None` when `done` is ahead of `submitted`, which is what a removed
 /// device reports (`u64::MAX`) and must not look like an empty queue.
@@ -2653,6 +2658,15 @@ pub(crate) fn pool_bytes() -> [u64; 2] {
     [up, rb]
 }
 
+/// Whether lists' scratch memory (constants and tables, which shaders read)
+/// lies in the card's memory, written by the CPU through the bus
+/// (`VICTORY_SCRATCH_BAR=1`; the default is upload memory, which the card
+/// reads through the bus).
+fn scratch_on_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BAR").is_some_and(|v| v == "1"))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2663,7 +2677,11 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let mapped = if scratch_on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let (buffer, data) = match mapped {
+        Some(made) => made,
+        None => host.upload_buffer(size)?,
+    };
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -11342,6 +11360,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         timing::add_since(Stage::SubmitLock, entered);
+        crate::vram_pages::catch_up(self);
         let was_working = working(true);
         submitting(1, runs.len());
         if crate::memory::ray_memory() {
@@ -11948,6 +11967,7 @@ impl Host {
                 own.note_mirror_baseline(card.sent_as);
             }
             *submitted += 1;
+            crate::vram_pages::before_execute(self, *submitted);
             // SAFETY: closed lists; the fence is ours.
             let exec_began = crate::record_timing::start();
             let signalled = unsafe {
@@ -12065,6 +12085,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let group_ranges = [(0, lists.len())];
+        crate::vram_pages::before_execute(self, *submitted + group_ranges.len() as u64);
         submitting(2, runs.len());
         let last_group = group_ranges.len().saturating_sub(1);
         let mut sync_waited = false;
@@ -13395,8 +13416,16 @@ impl HostList {
     /// recording its title address span and placed-aliasing status.
     pub(crate) fn shadow_buffer_state(&self, shadow: &crate::shadow::Shadow, wanted: u32) {
         let (start, len) = shadow.span();
+        let card = shadow.card_resource();
+        if let Some(resource) = card.as_ref()
+            && let Some(barrier) = crate::vram_pages::alias_barrier(shadow.id(), resource, wanted == BUFFER_WRITE)
+        {
+            // SAFETY: an open list and two buffers it holds.
+            unsafe { self.barriers(&[barrier]) };
+        }
+        let buffer = card.as_ref().unwrap_or(&shadow.buffer);
         self.record_buffer_state(
-            &shadow.buffer,
+            buffer,
             wanted,
             start.checked_add(len).map(|end| (start, end)),
             shadow.in_place(),
@@ -16982,6 +17011,10 @@ mod front_tests {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    crate::vram_pages::ensure_cpu(src as usize, len);
+    if title_dst {
+        crate::vram_pages::ensure_cpu(dst as usize, len);
+    }
     crate::copyback::materialize_range(src as usize, len, crate::copyback::AccessReason::Preparing);
     if title_dst {
         crate::copyback::materialize_range(
@@ -17139,6 +17172,7 @@ pub(crate) fn read_raw(src: *const u8, dst: &mut [u8]) -> bool {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::vram_pages::ensure_cpu(src as usize, len);
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes
         // (or title memory, whose page that is not there or not writable
@@ -17247,6 +17281,16 @@ impl Host {
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    /// The fence each submission signals, for a layer that retires its own copies.
+    pub(crate) fn submission_fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
+    /// The adapter this device was opened on, if the system named one.
+    pub(crate) fn local_adapter(&self) -> Option<&IDXGIAdapter3> {
+        self.adapter.as_ref()
     }
 
     /// A read-back buffer of at least `size` bytes, reusing one from the
@@ -17905,6 +17949,20 @@ impl Meter {
         crate::shadow::back_line(frames);
         crate::land::log(frames);
         crate::shadow::copy_line(frames);
+        if let Some(line) = crate::vram_pages::frame_line(frames) {
+            tracing::info!("{line}");
+        }
+        {
+            let [bytes, writes, written] = crate::shadow::mapped_window_stats();
+            if bytes > 0 || writes > 0 {
+                tracing::info!(
+                    "windows in card memory the CPU writes: {} MB, {:.1} shader writes ({:.2} MB) declared on them (per frame)",
+                    bytes >> 20,
+                    writes as f64 / frames.max(1.0),
+                    written as f64 / frames.max(1.0) / (1024.0 * 1024.0),
+                );
+            }
+        }
         crate::record_timing::log(frames);
         crate::refresh_split::line(frames);
         crate::texture::outline_line();
@@ -18802,6 +18860,85 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
+                None
+            }
+        }
+    }
+
+    /// Whether buffers can lie in the card's memory and be mapped by the CPU
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
+    /// that offer it); logged once.
+    pub(crate) fn mapped_card_memory(&self) -> bool {
+        static THERE: OnceLock<bool> = OnceLock::new();
+        *THERE.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS16,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let supported = ok && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(supported, "card memory the CPU maps");
+            supported
+        })
+    }
+
+    /// A buffer in the card's own memory that the CPU maps, shaders read and
+    /// (with `written`) may write. The CPU should only write it: a read of the
+    /// mapping crosses the bus a few bytes at a time.
+    pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.mapped_card_memory() {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: if written {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        let made = unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) => Some((buffer?, data.cast())),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
             }
         }
@@ -20730,7 +20867,11 @@ mod card_barriers_tests {
             match list.resolve_barrier_groups(Some(&read_a)) {
                 GroupWaitAction::Targeted(res) => {
                     assert_eq!(res.len(), 1);
-                    assert_eq!(res[0].as_raw(), sa.buffer.as_raw());
+                    // The buffer shaders see: the host copy, or the video-memory
+                    // binding when that layer is on and took it.
+                    let card = sa.card_resource();
+                    let seen = card.as_ref().unwrap_or(&sa.buffer);
+                    assert_eq!(res[0].as_raw(), seen.as_raw());
                 }
                 _ => panic!("expected Targeted([sa])"),
             }

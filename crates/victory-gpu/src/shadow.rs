@@ -83,6 +83,10 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// The copy is in the card's memory and the CPU maps it
+    /// ([`window_mapped_for`]): refreshes write it through the bus, and a
+    /// read of it is slow.
+    mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -93,6 +97,15 @@ pub(crate) struct Shadow {
     /// copy; the first ask remembers it so a pass over many views of one
     /// buffer does not ask the driver again.
     host_width: OnceLock<u64>,
+    /// Adopted binding. `vram_base` is 0 until known, `u64::MAX` when refused.
+    pub(crate) vram_gen: AtomicU64,
+    pub(crate) vram_base: AtomicU64,
+    pub(crate) vram_res: Mutex<Option<ID3D12Resource>>,
+    pub(crate) vram_in: AtomicU64,
+    pub(crate) refused_map: AtomicU64,
+    pub(crate) refused_budget: AtomicU64,
+    /// The adopted binding lies over private memory (served for reading only).
+    pub(crate) vram_private: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -344,9 +357,24 @@ pub(crate) fn card_copy_bytes() -> [u64; 3] {
     [
         CARD_BYTES[0].load(Ordering::Relaxed),
         CARD_BYTES[1].load(Ordering::Relaxed),
-        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
     ]
 }
+
+/// Windows whose copy is in card memory the CPU maps: bytes alive, and
+/// since the last call, shader writes declared on them (each one reads the
+/// copy back through the bus).
+pub(crate) fn mapped_window_stats() -> [u64; 3] {
+    [
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+        MAPPED_STATS[0].swap(0, Ordering::Relaxed),
+        MAPPED_STATS[1].swap(0, Ordering::Relaxed),
+    ]
+}
+
+/// Since the last [`mapped_window_stats`]: shader writes declared on mapped
+/// windows, and their bytes.
+static MAPPED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether snapshot and card setup skips scanning unchanged card copies,
 /// avoids redundant `card.before` locks/COM clones, and reuses scratch buffers
@@ -612,6 +640,51 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// The most bytes of window copies that lie in the card's memory and are
+/// written by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
+/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`, which needs a
+/// resizable BAR), so shaders read the card's memory instead of the PC's
+/// across the bus, and no second copy or upload. Refreshes of such a copy
+/// write it plainly (they never compare against it). A shader write
+/// declared on one reads it back through the bus: right, but slow, and
+/// counted in the frame line.
+///
+/// Windows go there while a fifth of the card's budget is free, as with
+/// [`window_card_for`], which comes first.
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Bytes alive of window copies in card memory the CPU maps.
+static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A buffer for a window copy of `size` bytes in card memory the CPU maps,
+/// if it is to be there ([`window_mapped_most`]).
+fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = window_mapped_most();
+    if most == 0 {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -4223,10 +4296,16 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if crate::vram_pages::active() {
+            crate::vram_pages::shadow_dropped(self.id);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
+        if self.mapped {
+            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -4676,7 +4755,49 @@ impl Shadow {
 
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
+        if let Some(base) = self.vram_gpu_base() {
+            return base + address.saturating_sub(self.start);
+        }
         self.gpu + (address - self.start)
+    }
+
+    fn vram_gpu_base(&self) -> Option<u64> {
+        if !crate::vram_pages::active() {
+            return None;
+        }
+        let generation = crate::vram_pages::bind_generation();
+        let base = self.vram_base.load(Ordering::Relaxed);
+        if self.vram_gen.load(Ordering::Relaxed) == generation && base != 0 && base != u64::MAX {
+            return Some(base);
+        }
+        crate::vram_pages::refresh_shadow(self);
+        let base = self.vram_base.load(Ordering::Relaxed);
+        (base != 0 && base != u64::MAX).then_some(base)
+    }
+
+    /// The reserved resource when this copy's pages are in video memory.
+    pub(crate) fn card_resource(&self) -> Option<ID3D12Resource> {
+        self.vram_gpu_base()?;
+        self.vram_res.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Width of the resource shaders see: the reserved buffer when adopted.
+    pub(crate) fn card_width(&self) -> u64 {
+        let width = self.host_width();
+        let base = self.vram_base.load(Ordering::Relaxed);
+        if !crate::vram_pages::active() || base == 0 || base == u64::MAX {
+            return width;
+        }
+        let cover = self.vram_in.load(Ordering::Relaxed).saturating_add(width.max(self.len));
+        let tile = 64u64 << 10;
+        cover.div_ceil(tile).saturating_mul(tile).min(1u64 << 30)
+    }
+
+    /// Drops the remembered host bytes so the next refresh copies them again.
+    pub(crate) fn invalidate_copied(&self) {
+        if let Ok(mut copied) = self.copied.try_lock() {
+            copied.fill(0);
+        }
     }
 
     /// The title memory the copy is of: its start and length.
@@ -4720,6 +4841,15 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
+        if crate::vram_pages::active() {
+            let base = self.vram_base.load(Ordering::Relaxed);
+            if base != 0
+                && base != u64::MAX
+                && self.vram_gen.load(Ordering::Relaxed) == crate::vram_pages::bind_generation()
+            {
+                return address.saturating_sub(self.start) + self.vram_in.load(Ordering::Relaxed);
+            }
+        }
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
     }
 
@@ -4777,8 +4907,16 @@ impl Shadow {
             },
             card: None,
             window: false,
+            mapped: false,
             place: None,
             host_width: OnceLock::new(),
+            vram_gen: AtomicU64::new(0),
+            vram_base: AtomicU64::new(0),
+            vram_res: Mutex::new(None),
+            vram_in: AtomicU64::new(0),
+            refused_map: AtomicU64::new(0),
+            refused_budget: AtomicU64::new(0),
+            vram_private: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -4804,6 +4942,14 @@ impl Shadow {
                 (None, std::ptr::null_mut())
             };
             (buffer, data, Some(Card::new(staging, size)))
+        } else if let Some((buffer, data)) = window.then(|| window_mapped_for(size)).flatten() {
+            crate::host::name(&buffer, || format!("{} mapped on the card", name()));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Self::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.mapped = true;
+            return Some(shadow);
         } else {
             let (buffer, data) = shared.or_else(|| host.shared_buffer(size))?;
             crate::host::name(&buffer, name);
@@ -4846,6 +4992,18 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        if self.mapped {
+            MAPPED_STATS[0].fetch_add(1, Ordering::Relaxed);
+            MAPPED_STATS[1].fetch_add(len, Ordering::Relaxed);
+        }
+        if crate::vram_pages::serve(self, address, len, true) {
+            return;
+        }
+        if crate::vram_pages::take_demoted() {
+            // It just left video memory: its host copy was not kept while
+            // there, and is brought up to date whole before the write.
+            self.refresh(list, self.start, self.len);
+        }
         crate::copyback::stat_declare(self);
         crate::copyback::note_gpu_reuse(self, address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -7201,6 +7359,11 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         self.card.is_some()
     }
 
+    /// Whether the copy is in card memory the CPU maps ([`window_mapped_for`]).
+    pub(crate) fn mapped(&self) -> bool {
+        self.mapped
+    }
+
     /// Size and the fence covering the last transient upload (0 before
     /// any). Called before a submission's first write to a transient copy.
     pub(crate) fn card_staging_needed(&self) -> Option<(u64, u64)> {
@@ -7880,6 +8043,66 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Another host copy overlaps `[va, va + len)` and is not one of `except`
+/// (an adopted binding's own id). A lock that is busy counts as foreign.
+pub(crate) fn foreign_covers(va: u64, len: u64, except: &[u64]) -> bool {
+    let end = va.saturating_add(len);
+    let mut seen = 0usize;
+    let foreign = |shadow: &Shadow| {
+        if except.contains(&shadow.id) && shadow.place.is_none() && shadow.card.is_none() {
+            return false;
+        }
+        true
+    };
+    let buffers = match BUFFERS.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+    };
+    for ((start, _), entry) in buffers.range(..=(va, usize::MAX)).rev().take(256) {
+        seen += 1;
+        if entry.end <= va {
+            break;
+        }
+        if *start < end
+            && let Some(shadow) = entry.shadow.as_ref()
+                && foreign(shadow) {
+                    return true;
+                }
+    }
+    if seen >= 256 {
+        return true;
+    }
+    for ((start, _), entry) in buffers.range((va, 0)..(end, usize::MAX)).take(256) {
+        seen += 1;
+        if seen > 256 {
+            return true;
+        }
+        if *start < end
+            && let Some(shadow) = entry.shadow.as_ref()
+                && foreign(shadow) {
+                    return true;
+                }
+    }
+    drop(buffers);
+    let loose = match LOOSE.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+    };
+    for ((start, span), shadow) in loose.iter().take(256) {
+        seen += 1;
+        if seen > 256 {
+            return true;
+        }
+        let send = start.saturating_add(*span);
+        if *start < end && va < send && foreign(shadow) {
+            return true;
+        }
+    }
+    seen > 256
+}
+
 /// Read-only lookup of an existing host copy holding `[address, address + len)`
 /// without creating one or updating usage timestamps (diagnostics).
 pub(crate) fn find_readonly(address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -8374,7 +8597,8 @@ fn lookup_entry(map: &mut BTreeMap<(u64, usize), Entry>, key: (u64, usize)) -> O
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        // With `VICTORY_PAGE_LOTS=2` the big ones too.
+        if (!big || crate::inplace::page_lots() >= 2) && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -8984,7 +9208,9 @@ mod card_merge_tests {
             }
             card.sent = Mutex::new(sends);
             shadow.card = Some(card);
-            *shadow.copied.lock().unwrap() = vec![1];
+            // The copy may cover two watch pages when the allocation is not on
+            // a 64 KiB boundary: every one of them is initialised.
+            shadow.copied.lock().unwrap().fill(1);
             let shadow = std::sync::Arc::new(shadow);
             let id = shadow.id;
             let base = title.as_ptr() as usize;

@@ -90,6 +90,175 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+/// `VICTORY_PAGE_LOTS`: 0 (unset) off. 1: the title's physical page pool
+/// is made committed (`SEC_COMMIT`, by the runtime, which falls back to a
+/// reserved section if Windows will not commit it) and each of its
+/// sections is opened whole as one host heap, once. A title buffer or a
+/// window whose mapped pages lie in one such section in order (the same
+/// address less offset for every view), holes allowed, is a buffer placed
+/// over that heap at their offset: the card reads and writes the title's
+/// own pages, with no copy, no refresh and no copy-back, whatever
+/// [`level`] says for buffers. A hole's page must be shown by no other
+/// view (the card's writes there reach nothing the title sees); mapping
+/// pages into a hole lets the buffer go ([`title_memory_freeing`]). 2:
+/// also the big buffers otherwise kept in the card's memory.
+///
+/// What it assumes is what [`level`] 2 assumes: not with
+/// `VICTORY_LATE_WAIT`. 2 is wrong as it stands (characters' faces drawn
+/// black or shiny, and slower): big buffers the card writes in place while
+/// other views of the same pages keep copies.
+///
+/// shortcut: on this PC's AMD driver the commit of sections opened as heaps
+/// is not given back when the process ends (some 6 GB a run, until Windows
+/// restarts; restarting the display driver does not free it). Off by
+/// default for that.
+pub fn page_lots() -> u8 {
+    static LOTS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LOTS.get_or_init(|| std::env::var("VICTORY_PAGE_LOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Page lots: placed now (count, bytes), placed since the start, sections
+/// opened, asks turned down (not one section in order, a hole shown
+/// elsewhere, a section not committed), refused by the host.
+static LOTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The heaps opened on the title's committed sections, by section handle.
+struct LotHeap(usize, ID3D12Heap);
+// SAFETY: a heap may be used from any thread.
+unsafe impl Send for LotHeap {}
+
+static LOT_HEAPS: Mutex<Vec<LotHeap>> = Mutex::new(Vec::new());
+
+fn lot_heaps() -> std::sync::MutexGuard<'static, Vec<LotHeap>> {
+    LOT_HEAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heap on committed section `section`, opened at its first use.
+fn lot_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
+    let mut heaps = lot_heaps();
+    if let Some(had) = heaps.iter().find(|h| h.0 == section) {
+        return Ok(had.1.clone());
+    }
+    let heap = open(device, From::Section(section))?;
+    heaps.push(LotHeap(section, heap.clone()));
+    LOTS[4].fetch_add(1, Ordering::Relaxed);
+    tracing::info!(section = format_args!("{section:#x}"), "page lots: a section of the title's pages opened whole as a host heap");
+    Ok(heap)
+}
+
+/// Why a stretch is no lot: its views are not one section in order, a
+/// hole's page is shown elsewhere, the section is not committed.
+#[derive(Debug, PartialEq, Eq)]
+enum NoLot {
+    Scattered,
+    HoleShown,
+    Reserved,
+}
+
+/// The section of the 64 KiB-aligned stretch `[at, at + bytes)` and the
+/// offset of `at` in it, when every title view in the stretch shows one
+/// committed section in order and the pages no view shows here are shown
+/// by none elsewhere. `Ok(None)`: no view in the stretch.
+fn lot_in(v: &Views, at: usize, bytes: usize) -> Result<Option<(usize, u64)>, NoLot> {
+    let end = at.saturating_add(bytes);
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, view)| (*base, *view));
+    let mut lot: Option<(usize, i128)> = None;
+    for (base, (_, section, offset)) in first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, view)| (*base, *view))) {
+        let delta = base as i128 - i128::from(offset);
+        match lot {
+            None => lot = Some((section, delta)),
+            Some(had) if had == (section, delta) => {}
+            Some(_) => return Err(NoLot::Scattered),
+        }
+    }
+    let Some((section, delta)) = lot else {
+        return Ok(None);
+    };
+    let Some(&(_, size, committed)) = v.sections.iter().find(|s| s.0 == section) else {
+        return Err(NoLot::Reserved);
+    };
+    if !committed {
+        return Err(NoLot::Reserved);
+    }
+    let Ok(offset) = u64::try_from(at as i128 - delta) else {
+        return Err(NoLot::Scattered);
+    };
+    if offset.saturating_add(bytes as u64) > size || !offset.is_multiple_of(K64 as u64) {
+        return Err(NoLot::Scattered);
+    }
+    // The holes: their pages of the section must be shown nowhere.
+    let mut page = at;
+    while page < end {
+        match v.views.range(..=page).next_back() {
+            Some((&base, &(n, _, _))) if base + n > page => page = base + n,
+            _ => {
+                if v.pages.contains_key(&(section, offset + (page - at) as u64)) {
+                    return Err(NoLot::HoleShown);
+                }
+                page += K64;
+            }
+        }
+    }
+    Ok(Some((section, offset)))
+}
+
+/// `[start, start + len)` placed over its page lot ([`page_lots`]);
+/// `None` if it is none or the host refused.
+fn place_lot(start: u64, len: u64) -> Option<Placed> {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let found = lot_in(&views(), at as usize, bytes as usize);
+    let (section, offset) = match found {
+        Ok(Some(lot)) => lot,
+        Ok(None) => return None,
+        Err(why) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                let v = views();
+                let shown: Vec<String> = v
+                    .views
+                    .range(..at as usize + bytes as usize)
+                    .rev()
+                    .take_while(|(base, view)| **base + view.0 > at as usize)
+                    .take(12)
+                    .map(|(base, (n, section, offset))| format!("{base:#x}+{n:#x}={section:#x}@{offset:#x}"))
+                    .collect();
+                tracing::info!(start = format_args!("{start:#x}"), len, ?why, views = ?shown, "page lots: no lot");
+            }
+            let k = match why { NoLot::Scattered => 5, NoLot::HoleShown => 6, NoLot::Reserved => 7 };
+            LOTS[k].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    };
+    let host = crate::host::host()?;
+    // The card may write the title's bytes: guards over them must not
+    // take them as unchanged.
+    crate::watch::writing(at as usize, bytes as usize);
+    let placed = lot_heap(&host.device, section).and_then(|heap| {
+        let buffer = place(&host.device, &heap, offset, bytes)?;
+        Ok((heap, buffer))
+    });
+    match placed {
+        Ok((heap, buffer)) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+            LOTS[2].fetch_add(1, Ordering::Relaxed);
+            LOTS[3].fetch_add(len, Ordering::Relaxed);
+            let count = LOTS[2].load(Ordering::Relaxed);
+            if count <= 8 || count.is_power_of_two() {
+                tracing::info!(count, start = format_args!("{start:#x}"), len, offset = format_args!("{offset:#x}"), "page lots: title memory placed over its section");
+            }
+            Some(Placed { buffer, heap, gpu, bias: start - at })
+        }
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "page lots: the host refused a buffer over a section: a copy instead");
+            }
+            None
+        }
+    }
+}
+
 /// The most title memory in place at once, in bytes
 /// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
 /// memory, also those the title never touched.
@@ -128,6 +297,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     if !private_whole(at as usize, bytes as usize) {
+        say_not_whole(at as usize, bytes as usize);
         return Err(None);
     }
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
@@ -141,6 +311,14 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if page_lots() > 0
+        && let Some(placed) = place_lot(start, len)
+    {
+        let at = if window { 0 } else { 2 };
+        STATS[at].fetch_add(1, Ordering::Relaxed);
+        STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+        return Some(placed);
+    }
     if level() < if window { 1 } else { 2 } {
         return None;
     }
@@ -311,6 +489,18 @@ fn say() {
         s[6],
         s[7]
     );
+    if page_lots() > 0 {
+        let l: Vec<u64> = LOTS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "page lots: {} sections opened whole; {} placed since the start ({} MB asked); turned down: {} not one section in order, {} a hole shown elsewhere, {} section not committed",
+            l[4],
+            l[2],
+            l[3] >> 20,
+            l[5],
+            l[6],
+            l[7]
+        );
+    }
     let w: Vec<u64> = WHY.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory turned down, by why (asks, MB): view memory with holes {} {}, scattered {} {}, other {} {}; a run not mappable {} {}; private not committed whole {} {}",
@@ -394,10 +584,22 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    lot_heaps().retain(|h| h.0 != section);
     let mut v = views();
     v.landing.remove(&section);
     v.sections.retain(|s| s.0 != section);
     v.sections.push((section, bytes, committed));
+}
+
+/// Drops a section record and its landing view. A test that opened a real
+/// section calls this before `CloseHandle`, so a reused handle value is not
+/// matched later.
+#[cfg(test)]
+pub(crate) fn forget_title_section(section: usize) {
+    lot_heaps().retain(|h| h.0 != section);
+    let mut v = views();
+    v.landing.remove(&section);
+    v.sections.retain(|s| s.0 != section);
 }
 
 struct LandingView(usize);
@@ -475,6 +677,7 @@ pub(crate) fn read_through_section(src: usize, dst: *mut u8, len: usize) -> bool
     if len == 0 {
         return false;
     }
+    crate::vram_pages::ensure_cpu(src, len);
     let mut v = views();
     let Cover::Run(section, offset) = cover_in(&v.views, src, len) else {
         return false;
@@ -506,6 +709,56 @@ pub(crate) fn read_through_section(src: usize, dst: *mut u8, len: usize) -> bool
     SECTION_READS[0].fetch_add(1, Relaxed);
     SECTION_READS[1].fetch_add(len as u64, Relaxed);
     true
+}
+
+fn landing_bytes(v: &mut Views, section: usize) -> Option<(*mut u8, u64)> {
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    let view = v.landing.entry(section).or_insert_with(|| {
+        LandingView(unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize)
+    });
+    if view.0 == 0 {
+        return None;
+    }
+    Some((view.0 as *mut u8, bytes))
+}
+
+/// One page of section `section` at `offset`, into `dst`. Does not read GPU memory.
+pub(crate) fn copy_section(section: usize, offset: u64, dst: *mut u8, len: usize) -> bool {
+    if section == 0 || len == 0 || dst.is_null() {
+        return false;
+    }
+    let mut v = views();
+    let Some((base, bytes)) = landing_bytes(&mut v, section) else {
+        return false;
+    };
+    if offset.checked_add(len as u64).is_none_or(|end| end > bytes) {
+        return false;
+    }
+    crate::safecopy::install();
+    unsafe { crate::safecopy::copy(dst, base.add(offset as usize), len) }
+}
+
+/// Writes the byte runs `runs` (offset, length) of `src` into section
+/// `section` at `offset`, and no other byte, so a byte the CPU stored and the
+/// card did not change keeps the CPU's value. Every view of the page sees it.
+pub(crate) fn merge_section(section: usize, offset: u64, src: &[u8], runs: &[(usize, usize)]) -> bool {
+    if section == 0 || src.is_empty() {
+        return false;
+    }
+    let mut v = views();
+    let Some((base, bytes)) = landing_bytes(&mut v, section) else {
+        return false;
+    };
+    if offset.checked_add(src.len() as u64).is_none_or(|end| end > bytes) {
+        return false;
+    }
+    crate::safecopy::install();
+    // SAFETY: every run lies inside `src`, and the section view covers
+    // `[offset, offset + src.len())` while the views lock is held.
+    runs.iter().all(|&(at, len)| {
+        at.checked_add(len).is_some_and(|end| end <= src.len())
+            && unsafe { crate::safecopy::copy(base.add(offset as usize + at), src.as_ptr().add(at), len) }
+    })
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -849,6 +1102,34 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
         && info.Type == mem::MEM_PRIVATE
         && info.Protect == mem::PAGE_READWRITE
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+}
+
+/// What Windows says of memory [`private_whole`] turned down, for the first
+/// 24 asks: whether it is private, committed, its protection and how far
+/// the first page's state reaches.
+fn say_not_whole(at: usize, len: usize) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return;
+    }
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    let views = views_between(at, at + len).len();
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        len,
+        queried = n != 0,
+        state = format_args!("{:#x}", info.State),
+        kind = format_args!("{:#x}", info.Type),
+        protect = format_args!("{:#x}", info.Protect),
+        allocation_protect = format_args!("{:#x}", info.AllocationProtect),
+        region = format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
+        allocation = format_args!("{:#x}", info.AllocationBase as usize),
+        title_views = views,
+        "title memory not private memory committed whole: what Windows says"
+    );
 }
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {
@@ -1460,7 +1741,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || page_lots() > 0 {
         say();
     }
     if probe_level() == 0 {
@@ -1702,6 +1983,42 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+/// How big a committed section the card opens as one heap
+/// (`cargo test --release -p victory-gpu lot_sizes -- --ignored --nocapture`).
+#[cfg(test)]
+mod lot_size_probe {
+    use super::*;
+
+    #[test]
+    #[ignore = "opens big sections on the real card"]
+    fn lot_sizes() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        for mb in [256u64, 1024, 2048, 3072, 4000, 4096, 4160, 6236] {
+            let bytes = mb << 20;
+            // SAFETY: plain section creation.
+            let handle = unsafe {
+                mem::CreateFileMappingW(windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, std::ptr::null())
+            };
+            if handle.is_null() {
+                eprintln!("{mb} MB: no section ({})", std::io::Error::last_os_error());
+                continue;
+            }
+            let opened = open(&host.device, From::Section(handle as usize));
+            let placed = opened.as_ref().ok().map(|heap| {
+                let first = place(&host.device, heap, 0, 64 << 20).map(|_| ()).map_err(|e| e.code());
+                let last = place(&host.device, heap, bytes - (64 << 20), 64 << 20).map(|_| ()).map_err(|e| e.code());
+                (first, last)
+            });
+            eprintln!("{mb} MB: open {:?}, placed first/last 64 MB {:?}", opened.as_ref().map(|_| ()).map_err(|e| e.code()), placed);
+            drop(opened);
+            // SAFETY: our handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
         }
     }
 }

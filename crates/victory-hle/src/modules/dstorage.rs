@@ -1335,6 +1335,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
+        victory_gpu::ensure_cpu(request.source as usize, size);
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
@@ -1362,6 +1363,7 @@ fn timed<T>(phase: usize, f: impl FnOnce() -> T) -> T {
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
+        victory_gpu::ensure_cpu(request.source as usize, out.len());
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());

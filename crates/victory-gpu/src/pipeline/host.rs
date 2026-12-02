@@ -490,8 +490,7 @@ fn sanitize_blend_for_targets(
 /// buffer's host copy, whose reads past its end return zeros, rather than
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
-/// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `VICTORY_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// placed after it (memory it has freed: the device is removed). `VICTORY_ROOT_SRV_DIRECT=1` goes back to root descriptors.
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
@@ -1370,6 +1369,11 @@ mod tests {
         };
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
+            return;
+        }
+        // The software adapter reports depth bounds but draws through them.
+        if std::env::var_os("VICTORY_D3D12_WARP").is_some() {
+            eprintln!("software adapter: depth bounds not applied; skipped");
             return;
         }
         let Some(dxc) = dxc() else {

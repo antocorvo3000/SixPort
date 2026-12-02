@@ -4721,9 +4721,9 @@ impl<'a> Lower<'a> {
     }
 
     /// An operand read as f16 data: GFX10 puts an inline f16 constant in
-    /// the low half of the operand (upstream PR #637, checked there against
-    /// the instruction encodings; the half-and-half reading taken from PR
-    /// #458 gave the high half the constant too).
+    /// the low half of the operand (checked against the instruction
+    /// encodings; a half-and-half reading gave the high half the constant
+    /// too).
     fn f16_operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
         match *op {
             Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(inline_f16(c))),
@@ -11282,8 +11282,8 @@ impl<'a> Lower<'a> {
             // Toward zero, saturating at the 16-bit range (infinities
             // included); NaN gives 0. Clamped in f32 first, where every
             // f16 is exact, so the conversion never leaves i32's range
-            // (upstream PR #384's arithmetic; the source's abs and neg
-            // modifiers are applied by `half_fsrc`, as before).
+            // (the source's abs and neg modifiers are applied by
+            // `half_fsrc`, as before).
             let a = self.half_fsrc(inst, 0)?;
             let (lo, hi) = if name == "v_cvt_u16_f16" {
                 (0.0f32, 65535.0f32)
@@ -12979,8 +12979,8 @@ impl<'a> Lower<'a> {
                     if offset_word {
                         // DXIL wants immediate offsets in -8..=7 here; the
                         // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
+                        // constant word in range becomes immediates;
+                        // anything else keeps the
                         // offsets computed above (upstream refuses those).
                         let w = addr_val(self, 0)?;
                         if let Some(w) = self.s.m.int_value(w) {

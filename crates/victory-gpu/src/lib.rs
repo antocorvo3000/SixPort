@@ -86,6 +86,8 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod vram_pages;
 pub mod signature;
 #[cfg(windows)]
 mod texture;
@@ -109,7 +111,11 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use wcskip::{title_memory_piece, title_memory_reserved};
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{page_lots, title_memory_freeing, title_memory_section, title_memory_view};
+#[cfg(windows)]
+pub use vram_pages::{
+    cpu_wrote, ensure_cpu, note_committed, note_mapped, note_pages_freed, note_section_freed, note_unmapped, switched_on,
+};
 #[cfg(windows)]
 pub use watch::{
     MapCall, MapRedundant, map_skip_same, page_notices_lean, set_title_memory_realizer, title_memory_call, title_memory_committed, title_memory_reading, title_memory_shown,
