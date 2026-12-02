@@ -118,6 +118,7 @@ struct HistoryInner {
 /// Persistent per-texture hash and rewrite history kept across staging-buffer
 /// drops and residency evictions.
 pub(crate) struct History {
+    #[allow(dead_code)]
     resource: usize,
     inner: Mutex<HistoryInner>,
     /// Its turn's hash waits for the thread (`VICTORY_TEXTURE_HASH_BEHIND`).
@@ -202,6 +203,7 @@ pub(crate) struct Staging {
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
     detiled: std::sync::atomic::AtomicU32,
+    #[allow(dead_code)]
     judged: [std::sync::atomic::AtomicU64; 2],
     /// For such a texture: when an upload last left a held level without
     /// tiles (`crate::host::moment`, never 0; 0: none did). The upload is
@@ -1702,7 +1704,6 @@ fn judgement_for(memory: usize, size: usize) -> [u64; 2] {
 /// `snapshot` gives the callback owned read-buffer bytes so the store
 /// hashes and converts the same data even when the title writes again.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn check_memory_changed(
     memory: *const u8,
     size: usize,
@@ -2077,7 +2078,7 @@ impl History {
         if crate::copyback::has_active_guards() {
             drop(inner);
             crate::copyback::materialize_range(
-                memory as usize,
+                memory,
                 size,
                 crate::copyback::AccessReason::Preparing,
             );
@@ -3930,6 +3931,7 @@ mod title_memory_tests {
         crate::detile::FORCE.set(false);
     }
 
+    #[allow(dead_code)]
     fn partial_throttle_bypasses_wait_when_guard_sees_write() {
         assert!(!super::should_skip_partial(None, 100, false, true));
         // Unwritten partial texture waits 30 frames even with immediate enabled.

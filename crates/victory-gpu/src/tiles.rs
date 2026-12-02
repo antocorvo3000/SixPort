@@ -175,9 +175,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
                 return None;
             }
-            let Some(heap) = made else {
-                return None;
-            };
+            let heap = made?;
             // The reserved texture has no memory of its own. This heap does.
             crate::card_ledger::watch_heap(&heap, crate::card_ledger::TILE_HEAP);
             let fresh = Heap {

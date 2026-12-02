@@ -595,7 +595,7 @@ fn record_batch_with(
     l: &ID3D12GraphicsCommandList,
     items: &[BatchItem<'_>],
     cap_bytes: u64,
-    mut make_uav: impl FnMut(u64) -> Option<ID3D12Resource>,
+    make_uav: impl FnMut(u64) -> Option<ID3D12Resource>,
     mut keep: impl FnMut(&ID3D12Resource),
 ) -> Vec<usize> {
     use crate::host::transition;
@@ -626,7 +626,7 @@ fn record_batch_with(
     let cap = cap_bytes.max(max_item);
     let wanted = sum_bytes.min(cap).max(max_item);
     let Some((scratch, scratch_size, mut from_common)) =
-        acquire_scratch_with(d, wanted, |size| make_uav(size))
+        acquire_scratch_with(d, wanted, make_uav)
     else {
         return (0..items.len()).collect();
     };

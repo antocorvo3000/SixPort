@@ -536,7 +536,7 @@ pub(super) fn resolve_identity(
     view: Option<&View>,
     tag: u32,
     key: u64,
-    mut shadows: Option<&mut ShadowCache>,
+    shadows: Option<&mut ShadowCache>,
     placed: Option<&mut PlacedCache>,
 ) -> ResolvedIdentity {
     let mut out = ResolvedIdentity {
@@ -670,7 +670,7 @@ pub(super) fn resolve_identity(
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 if len > 0
                     && let Some((id, ptr, start)) =
-                        lookup_shadow_readonly(addr, len, shadows.as_deref_mut())
+                        lookup_shadow_readonly(addr, len, shadows)
                 {
                     let exact = lookup_exact_readonly(view, addr, start);
                     let (id, ptr) = exact.unwrap_or((id, ptr));

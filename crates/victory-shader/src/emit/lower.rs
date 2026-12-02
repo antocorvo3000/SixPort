@@ -4509,7 +4509,7 @@ impl<'a> Lower<'a> {
                     .s
                     .op(pass, "binary.f32", Attr::ReadNone, f32t, pick, &[fseen, fv]);
                 let wanted = self.as_int(wanted);
-                let found = if super::ray_shaders() {
+                if super::ray_shaders() {
                     let change = self.s.m.new_block();
                     let skip_cmp = self.s.m.cmp(pass, pred::EQ, wanted, seen);
                     self.s.m.terminate(pass, Term::CondBr(skip_cmp, done, change));
@@ -4557,8 +4557,7 @@ impl<'a> Lower<'a> {
                     self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
                     self.cur = done;
                     found
-                };
-                found
+                }
             }
         };
         let was = self.end_guarded(at, &[(was, old)])[0];

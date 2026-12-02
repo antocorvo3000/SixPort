@@ -199,6 +199,7 @@ fn left_uncompared_from(value: Option<&str>) -> bool {
 /// Whether a declared range is compared after the lists: it has hashes on
 /// the card (`twin`), its results fit (`fits`), and it is not `left` on the
 /// card while `uncompared` ([`left_uncompared`]) is on.
+#[allow(dead_code)]
 pub(crate) fn compared(twin: bool, fits: bool, left: bool, uncompared: bool) -> bool {
     twin && fits && !(left && uncompared)
 }

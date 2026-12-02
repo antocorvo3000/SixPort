@@ -161,7 +161,7 @@ impl AheadFix {
         let mut new_recent = Vec::new();
         let mut recorded = 0u64;
 
-        for (item, view) in deduped.drain(..).zip(decoded.into_iter()) {
+        for (item, view) in deduped.drain(..).zip(decoded) {
             if matches!(
                 view.as_ref(),
                 Some(View::Sampler(..) | View::ConsoleSampler(..))

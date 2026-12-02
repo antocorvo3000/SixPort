@@ -993,7 +993,7 @@ fn derive_graphics(
                 .cast::<u32>()
                 .read_unaligned()
         };
-        if !matches!(kind, 0 | 1 | 2 | 3) {
+        if !matches!(kind, 0..=3) {
             log_unexpressed(kind, count, source, descs);
             refused = true;
         }

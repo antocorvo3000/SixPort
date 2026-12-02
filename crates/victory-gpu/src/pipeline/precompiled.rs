@@ -527,10 +527,10 @@ fn fail_out(out: *mut This) -> HRESULT {
     E_NOTIMPL
 }
 
-fn resolve_program<'a>(
-    index: &'a ProgramIndex,
+fn resolve_program(
+    index: &ProgramIndex,
     blob: Blob,
-) -> Result<(HwStage, &'a Arc<[u8]>), FailWhy> {
+) -> Result<(HwStage, &Arc<[u8]>), FailWhy> {
     let bytes = read_blob(blob, MAX_BLOB_BYTES).ok_or(FailWhy::BadBlob)?;
     let id = shaderpack::program_id(&bytes).ok_or(FailWhy::NoProgramId)?;
     index.get(&id).ok_or(FailWhy::ShaderNotFound)

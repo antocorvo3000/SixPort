@@ -36,6 +36,7 @@ pub(crate) fn record_parallel_from(value: Option<&str>) -> bool {
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Stage {
     DrawCall = 0,
     DispatchCall = 1,

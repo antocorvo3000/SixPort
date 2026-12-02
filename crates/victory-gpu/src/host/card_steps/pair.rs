@@ -18,7 +18,7 @@ pub(super) fn refused(why: &str, runs: &[&HostList], copies: &[Writer], writers:
         return;
     }
     let n = TOLD.fetch_add(1, Ordering::Relaxed);
-    if n >= 32 && n % 1024 != 0 {
+    if n >= 32 && !n.is_multiple_of(1024) {
         return;
     }
     let mut writes = HashSet::new();

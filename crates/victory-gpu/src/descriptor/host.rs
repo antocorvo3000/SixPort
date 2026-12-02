@@ -1297,7 +1297,7 @@ impl TextureQueue {
         if let Some(limit) = recheck_bytes_limit && order.len() < max {
             // Periodic looks run oldest first, bounded by fingerprinted bytes
             // per pass; looks over the bound stay due for the next pass.
-            rechecks.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            rechecks.sort_unstable_by_key(|a| (a.0, a.1, a.2));
             let mut recheck_bytes = 0u64;
             for (_, write, index, len) in rechecks {
                 if order.len() >= max {
@@ -1330,7 +1330,7 @@ impl TextureQueue {
                 (timed, key, w.write, index, w.checked.1, w.is_recheck())
             })
             .collect();
-        ready.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+        ready.sort_unstable_by_key(|a| (a.0, a.1, a.2, a.3));
         let mut order = Vec::with_capacity(max.min(ready.len()));
         let mut recheck_bytes = 0u64;
         for (_, _, write, index, len, is_recheck) in ready {
@@ -2984,6 +2984,7 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
+    #[allow(dead_code)]
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         self.take_changed_with_keys()
             .into_iter()
@@ -4500,16 +4501,14 @@ impl HostHeap {
         if for_draw {
             self.prepare_draw(index, handle);
         } else {
-            if let Some(af) = &self.ahead_fix {
-                if !super::is_ahead_round() {
+            if let Some(af) = &self.ahead_fix
+                && !super::is_ahead_round() {
                     af.forget(index);
                 }
-            }
-            if let Some(ac) = &self.ahead_check {
-                if !super::is_ahead_round() {
+            if let Some(ac) = &self.ahead_check
+                && !super::is_ahead_round() {
                     ac.forget(index);
                 }
-            }
         }
         self.mirror_record(index, handle, for_draw, None, false, crate::texture::show_after())
     }
@@ -4772,7 +4771,7 @@ impl HostHeap {
         tag: u32,
         i: u32,
         generation: u32,
-        made: &mut Vec<u64>,
+        made: &mut [u64],
         local: usize,
     ) -> LockedMirror {
         let fast = mode == MirrorApply::Templates;
@@ -5379,16 +5378,14 @@ pub(crate) fn warm_draw_copies(handles: &[u64]) {
     let mut asks = Vec::new();
     for &handle in handles {
         let Some(view) = super::view(handle) else { continue };
-        if let Some((base, width)) = buffer_extent(&view) {
-            if seen.insert((base, width)) {
+        if let Some((base, width)) = buffer_extent(&view)
+            && seen.insert((base, width)) {
                 asks.push((base, width));
             }
-        }
-        if let Some((address, len)) = buffer_range(&view) {
-            if len != 0 && seen.insert((address, len)) {
+        if let Some((address, len)) = buffer_range(&view)
+            && len != 0 && seen.insert((address, len)) {
                 asks.push((address, len));
             }
-        }
     }
     crate::shadow::warm_finds(&asks);
 }
@@ -7917,7 +7914,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(q.checked_at(7), Some((0x2000, 4096, 0xbeef, 0, 1, None, true)));
         assert_eq!(q.room(5), 1);
         assert_eq!(q.due_at(5, 1300, 16, limit), [(7, write)]);
-        assert_eq!(q.checked_at(7).unwrap().6, true);
+        assert!(q.checked_at(7).unwrap().6);
 
         // `later` clears settling and checked state.
         q.later(7, write, 6, 16);
@@ -8985,7 +8982,7 @@ mod heap_pass_hold_tests {
     static HOOK_AT: AtomicU64 = AtomicU64::new(0);
 
     fn rewrite_on_read(index: u32, handle: u64) {
-        if index % 4 != 0 || index == 70 {
+        if !index.is_multiple_of(4) || index == 70 {
             return;
         }
         write_buffer(handle, HOOK_AT.load(Ordering::Acquire), 8);
@@ -9126,7 +9123,6 @@ mod mirror_apply_tests {
 
     /// The unsigned twin of a 16-bit float or signed format has its layout,
     /// and only buffer views in such a format are shown as another view.
-
     fn write_placed_buffer(slot: &mut [u8], address: u64, unordered: bool, elements: u32) {
         let resource = [1, 0, 0, 0, 4096, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0];
         let mut desc = [0; 16];
@@ -10201,7 +10197,7 @@ mod heap_addresses_tests {
         let d = super::constant_raw_desc(&buf, base + width - 16, 8).unwrap();
         // SAFETY: raw buffer SRV.
         let b = unsafe { d.Anonymous.Buffer };
-        assert_eq!((b.FirstElement, b.NumElements), (((width - 16) / 4) as u64, 4));
+        assert_eq!((b.FirstElement, b.NumElements), ((width - 16) / 4, 4));
 
         // Zero size, unaligned, and past-end are rejected.
         assert!(super::constant_raw_desc(&buf, base + width - 16, 0).is_none());

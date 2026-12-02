@@ -1,6 +1,7 @@
 //! Fenced snapshots of the selected traversal shader's counters. All host
 //! command lists submit to the same D3D12 queue. Capture only the suffix
 //! after the fault directory, leaving normal fault collection in place.
+#![allow(dead_code)]
 
 use victory_shader::emit::{MEMORY_FAULTS, RAY_PROBE_DWORDS, RAY_PROBE_HASH, ray_probe_enabled};
 use windows::Win32::Graphics::Direct3D12::*;

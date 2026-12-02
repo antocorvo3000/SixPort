@@ -3275,7 +3275,7 @@ mod stage_wait_tests {
                 (NON_PIXEL_SHADING | CLEAR_UNORDERED_ACCESS_VIEW, ALL_SHADING | CLEAR_UNORDERED_ACCESS_VIEW),
             ] {
                 stage_wait(&enhanced, stages);
-                list.ResourceBarrier(&[barrier.clone()]);
+                list.ResourceBarrier(std::slice::from_ref(&barrier));
             }
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

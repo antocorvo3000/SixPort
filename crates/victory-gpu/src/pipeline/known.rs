@@ -743,7 +743,7 @@ mod tests {
         let graphics = super::super::make::key(std::slice::from_ref(&vs), Some(&state));
         {
             let mut book = recorder.book.lock().unwrap();
-            record(&mut book, &compute, &[cs.clone()], None);
+            record(&mut book, &compute, std::slice::from_ref(&cs), None);
             record(&mut book, &graphics, &[vs], Some(&state));
             record(&mut book, &compute, &[cs], None);
         }

@@ -568,7 +568,7 @@ fn apply_patches(base: usize) {
     ];
     let hex = |s: &str| -> Option<Vec<u8>> {
         let s = s.trim();
-        (s.len() % 2 == 0).then_some(())?;
+        s.len().is_multiple_of(2).then_some(())?;
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
     };
     let mut skip: Vec<u32> = std::env::var("VICTORY_PATCH_SKIP")

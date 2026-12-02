@@ -523,13 +523,13 @@ mod tests {
         );
         if let (Some((budget, used_before)), Some((_, used_held)), Some((_, used_after))) =
             (before_use, held_use, local_usage(&device))
+            && budget > 0
+            && used_held >= used_before.saturating_add(info.SizeInBytes)
         {
-            if budget > 0 && used_held >= used_before.saturating_add(info.SizeInBytes) {
-                assert!(
-                    used_after < used_held,
-                    "local use stayed at {used_after} after release (held {used_held})"
-                );
-            }
+            assert!(
+                used_after < used_held,
+                "local use stayed at {used_after} after release (held {used_held})"
+            );
         }
     }
 

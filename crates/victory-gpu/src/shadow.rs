@@ -648,22 +648,22 @@ fn take_shadow_dirty(
         c.touched.store(false, Ordering::Release);
     }
     let mut owned_ranges = Vec::new();
-    let ranges_slice: &[ (usize, usize) ];
+    
     let mut returned_ranges = Vec::new();
-    match reuse_ranges {
+    let ranges_slice: &[ (usize, usize) ] = match reuse_ranges {
         Some(out) => {
             out.clear();
             if !dirty.is_empty() {
                 out.extend(dirty.drain(..));
             }
-            ranges_slice = out.as_slice();
+            out.as_slice()
         }
         None => {
             owned_ranges = std::mem::take(&mut *dirty);
-            ranges_slice = owned_ranges.as_slice();
+            owned_ranges.as_slice()
             // Hand back `owned_ranges` below once `sent` has been extended.
         }
-    }
+    };
     let still_active = if is_relay {
         let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
         if !sent.is_empty() {
@@ -5849,8 +5849,7 @@ fn push_dirty_run(runs: &mut Vec<(usize, usize)>, lo: usize, hi: usize) {
         verify_bytes: bool,
         lean: bool,
     ) -> (Vec<(usize, usize)>, StaleScan) {
-        let mut scan = StaleScan::default();
-        scan.copies = 1;
+        let mut scan = StaleScan { copies: 1, ..Default::default() };
         let stale = self.stale_scan_run_prepared(prep, ask, verify_bytes, lean, &mut scan, under_wide(), true);
         (stale, scan)
     }
@@ -8023,7 +8022,7 @@ fn sharer(map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize), end: u64, mode
             continue;
         }
         let same = k.0 == key.0 && e.end == end;
-        if !same && (mode < 2 || (key.0 - k.0) % 256 != 0) {
+        if !same && (mode < 2 || !(key.0 - k.0).is_multiple_of(256)) {
             continue;
         }
         let len = e.end - k.0;

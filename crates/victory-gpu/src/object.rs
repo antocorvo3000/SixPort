@@ -371,7 +371,7 @@ pub(crate) fn calling_modules(most: usize) -> String {
                 break;
             }
         }
-        return out.join(" <- ");
+        out.join(" <- ")
     }
     #[cfg(not(windows))]
     String::new()
@@ -419,6 +419,15 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     unsafe { std::mem::transmute_copy(&f) }
 }
 
+/// Adds a reference to an object that has one; false if it has none any
+/// more (its last one is being released).
+#[cfg(windows)]
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed yet.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,13 +443,4 @@ mod tests {
         assert_eq!(g[..4], [0xf1, 0x19, 0x98, 0x18]);
         assert_eq!(guid_text(&g), "189819f1-1db6-4b57-be54-1821339b85f7");
     }
-}
-
-/// Adds a reference to an object that has one; false if it has none any
-/// more (its last one is being released).
-#[cfg(windows)]
-pub(crate) fn add_ref_alive(this: This) -> bool {
-    // SAFETY: `this` is one of our objects, not freed yet.
-    let refs = &unsafe { &*this }.refs;
-    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }

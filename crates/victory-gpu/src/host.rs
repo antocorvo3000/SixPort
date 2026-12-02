@@ -3517,6 +3517,7 @@ fn card_fetch_lanes() -> u32 {
 }
 
 /// [`card_fetch_lanes`]'s reading of its switch.
+#[allow(clippy::manual_unwrap_or)]
 pub(crate) fn parse_card_fetch_lanes(value: Option<&str>) -> u32 {
     match value.and_then(|v| v.trim().parse::<u32>().ok()) {
         Some(n @ (128 | 256 | 512 | 1024)) => n,
@@ -5292,8 +5293,7 @@ fn stale_scan_single_copy_parallel(
     lean: bool,
     wide: bool,
 ) -> (Vec<(usize, usize)>, crate::shadow::StaleScan) {
-    let mut scan = crate::shadow::StaleScan::default();
-    scan.copies = 1;
+    let mut scan = crate::shadow::StaleScan { copies: 1, ..Default::default() };
     if prep.busy.is_empty() || prep.unwatched {
         return shadow.stale_scan_finish_prepared(prep, ask, verify, lean);
     }
@@ -5335,7 +5335,7 @@ fn stale_scan_single_copy_parallel(
         .enumerate()
         .map(|(i, (a, e))| (i, a, e, e - a))
         .collect();
-    weighted.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+    weighted.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
     let jobs: Vec<Box<dyn FnOnce() + Send>> = weighted
         .into_iter()
         .map(|(i, a, e, _)| {
@@ -5416,7 +5416,7 @@ fn stale_under_flights_prepared(
             record_timing::add_since(Stage::SubmitStaleScanWork, work_started);
             single_res = Some((idx, res.0, res.1));
         } else {
-            active.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
             let shared_out: std::sync::Arc<Mutex<Vec<(usize, Vec<(usize, usize)>, crate::shadow::StaleScan)>>> =
                 std::sync::Arc::new(Mutex::new(Vec::with_capacity(active.len())));
             let jobs: Vec<Box<dyn FnOnce() + Send>> = active
@@ -5491,7 +5491,7 @@ fn stale_under_flights_prepared(
         record_timing::add_since(Stage::SubmitStaleScanWork, work_started);
         *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
     } else if active.len() >= 2 {
-        active.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        active.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         let jobs: Vec<Box<dyn FnOnce() + Send>> = active
             .into_iter()
             .map(|(i, _)| {
@@ -6858,7 +6858,7 @@ fn late_line(frames: f64) {
     {
         let t: Vec<f64> = STALE_STATS.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let mut copies = std::mem::take(&mut *STALE_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
-        copies.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        copies.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         let most: Vec<String> = copies
             .iter()
             .take(6)
@@ -8311,8 +8311,8 @@ impl Host {
         let rest = prep_rest();
         let mut return_ranges: Vec<Vec<(usize, usize)>> = Vec::new();
         if !crate::shadow::cards() {
-            if let Some((mut d, _)) = pre_declared {
-                if rest {
+            if let Some((mut d, _)) = pre_declared
+                && rest {
                     let mut inputs = CARD_INPUTS.lock().unwrap_or_else(|e| e.into_inner());
                     for (_, r) in d.drain(..) {
                         inputs.give_range_vec(r);
@@ -8321,7 +8321,6 @@ impl Host {
                         inputs.declared = d;
                     }
                 }
-            }
             return None;
         }
         add_card_setup(CardSetupStat::CardBeforeCalls, 1);
@@ -12104,11 +12103,10 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[a..b]);
                     awake::sent(&self.device);
                 }
-                if i == last_group && !sync_waited {
-                    if let Err(e) = flush_sync_copy_wait(&mut sync_waited) {
+                if i == last_group && !sync_waited
+                    && let Err(e) = flush_sync_copy_wait(&mut sync_waited) {
                         wait_failed = Some(e);
                     }
-                }
                 if i == last_group {
                     self.card_sent_marked(std::mem::take(&mut readback), resolve);
                 } else {
@@ -15932,12 +15930,11 @@ impl Batch {
         } else if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
-        if self.last_refresh.0 == key {
-            if let Some(r) = self.refreshes.get_mut(self.last_refresh.1) {
+        if self.last_refresh.0 == key
+            && let Some(r) = self.refreshes.get_mut(self.last_refresh.1) {
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
                 return;
             }
-        }
         match self.index.get(&key) {
             Some(&at) => {
                 self.last_refresh = (key, at);
@@ -16385,7 +16382,7 @@ impl Batch {
             record_timing::add_since(Stage::SubmitFrontAskAhead, ahead_started);
         }
         let sort_started = record_timing::start();
-        due.sort_unstable_by(|a, b| b.2.saturating_sub(b.1).cmp(&a.2.saturating_sub(a.1)));
+        due.sort_unstable_by_key(|a| std::cmp::Reverse(a.2.saturating_sub(a.1)));
         let jobs: Vec<Box<dyn FnOnce() + Send>> = if lean {
             Self::gather_jobs_with(&mut due, true, Self::update_batch)
         } else {
@@ -20268,7 +20265,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let sa = crate::shadow::find(mem as u64, page as u64).unwrap();
 
         let (fill_buf, fill_ptr) = host.shared_buffer(4096).unwrap();
-        let copy_src = vec![0x7bu8; 128];
+        let copy_src = [0x7bu8; 128];
 
         let list = host.new_list().unwrap();
         for i in 0..20 {
@@ -20665,11 +20662,11 @@ mod card_barriers_tests {
         // SAFETY: `D3D12_HEAP_PROPERTIES` and `D3D12_RESOURCE_DESC` match `resource` types in layout and size.
         let (heap_props, tex_desc): (crate::resource::HeapProperties, crate::resource::ResourceDesc) = unsafe {
             (
-                std::mem::transmute(D3D12_HEAP_PROPERTIES {
+                std::mem::transmute::<D3D12_HEAP_PROPERTIES, crate::resource::HeapProperties>(D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
                 }),
-                std::mem::transmute(D3D12_RESOURCE_DESC {
+                std::mem::transmute::<D3D12_RESOURCE_DESC, crate::resource::ResourceDesc>(D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: 16,
                     Height: 16,

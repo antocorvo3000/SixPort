@@ -1824,21 +1824,17 @@ impl Module {
             Op::Phi(_) => Effect::Lanes,
             Op::Call(f, args) => {
                 let name = &self.funcs[*f as usize].name;
-                if !host_handles.is_empty()
+                if (!host_handles.is_empty()
                     && name.starts_with("dx.op.rawBufferLoad.")
-                    && args.get(1).is_some_and(|h| host_handles.contains(h))
-                {
-                    Effect::Pure
-                } else if ro_classes.0
-                    && (name.starts_with("dx.op.rawBufferLoad.")
-                        || name.starts_with("dx.op.bufferLoad."))
-                {
-                    Effect::Pure
-                } else if ro_classes.1
-                    && (name.starts_with("dx.op.textureLoad.")
-                        || name.starts_with("dx.op.sampleLevel.")
-                        || name.starts_with("dx.op.sampleCmpLevelZero.")
-                        || name.starts_with("dx.op.textureGather"))
+                    && args.get(1).is_some_and(|h| host_handles.contains(h)))
+                    || (ro_classes.0
+                        && (name.starts_with("dx.op.rawBufferLoad.")
+                            || name.starts_with("dx.op.bufferLoad.")))
+                    || (ro_classes.1
+                        && (name.starts_with("dx.op.textureLoad.")
+                            || name.starts_with("dx.op.sampleLevel.")
+                            || name.starts_with("dx.op.sampleCmpLevelZero.")
+                            || name.starts_with("dx.op.textureGather")))
                 {
                     Effect::Pure
                 } else {
@@ -5366,7 +5362,7 @@ mod tests {
             m.function("main", main_ty, None, true);
             let b = m.new_block();
             let s = m.i32(u32::from(SLOT_STRIDES));
-            let sp = m.i32(u32::from(ROOT_CBV_SPACE));
+            let sp = m.i32(ROOT_CBV_SPACE);
             let k0 = m.i8(0);
             let bind = m.aggregate(bind_ty, &[s, s, sp, k0]);
             let op_bind = m.i32(217);
@@ -5723,7 +5719,7 @@ mod tests {
             m.i8(1),
             m.undef(i32t),
         );
-        let sp = m.i32(u32::from(ROOT_CBV_SPACE));
+        let sp = m.i32(ROOT_CBV_SPACE);
         let k0 = m.i8(0);
         let f_false = m.bool(false);
 

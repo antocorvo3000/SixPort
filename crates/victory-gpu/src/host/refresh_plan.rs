@@ -684,11 +684,10 @@ impl LeanPlan {
                             if has_parts {
                                 e.lean_written_in = part;
                             }
-                            if !saw_run && let Some(span) = e.active.take() {
-                                if let Some(out) = asked_out.as_mut() {
+                            if !saw_run && let Some(span) = e.active.take()
+                                && let Some(out) = asked_out.as_mut() {
                                     out.push(span);
                                 }
-                            }
                         } else if is_for_submit && e.watched {
                             e.lean_written_in = part;
                             if let Some((from, to)) = e.active

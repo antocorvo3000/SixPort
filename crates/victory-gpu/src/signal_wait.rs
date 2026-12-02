@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(SPIN_US.load(Relaxed), spins);
         assert_eq!(wait(10), WAIT_TIMEOUT);
         assert_eq!(EVENT_US.load(Relaxed) > before, enabled());
-        assert_eq!(SPIN_US.load(Relaxed) >= spins, true);
+        assert!(SPIN_US.load(Relaxed) >= spins);
 
         crate::fence::set(fence, 1);
         assert_eq!(wait(0), WAIT_OBJECT_0);

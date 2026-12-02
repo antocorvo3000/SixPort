@@ -102,6 +102,7 @@ pub(crate) fn scale_thousandths() -> u64 {
 /// Whether the emergency LRU must leave `this` alone. Pinned (a live slot
 /// names it) always. Otherwise the last use has to be at least `idle_ms`
 /// of wall time ago, not a count of frames.
+#[allow(dead_code)]
 pub(crate) fn lru_keeps(pinned: bool, used_ms: u64, now_ms: u64, idle_ms: u64) -> bool {
     pinned || now_ms.saturating_sub(used_ms) < idle_ms
 }

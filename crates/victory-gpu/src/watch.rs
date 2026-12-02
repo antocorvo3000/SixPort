@@ -4679,7 +4679,7 @@ fn publish(_noted: &Journal, written: &[usize], start: usize, end: usize, holes:
         let claim = if fault_aside() {
             claim_blocks(&[block])
         } else {
-            Some(port_guard().then(|| Claims::wait_for(&[block])).unwrap_or_else(Claims::none))
+            Some(if port_guard() { Claims::wait_for(&[block]) } else { Claims::none() })
         };
         if claim.is_some() && g.clean.contains(&block) {
             PUBLISHED.set(block);
@@ -4709,7 +4709,7 @@ fn publish(_noted: &Journal, written: &[usize], start: usize, end: usize, holes:
         let claim = if fault_aside() {
             claim_blocks(&[block])
         } else {
-            Some(port_guard().then(|| Claims::wait_for(&[block])).unwrap_or_else(Claims::none))
+            Some(if port_guard() { Claims::wait_for(&[block]) } else { Claims::none() })
         };
         if claim.is_none() {
             continue;
@@ -5894,10 +5894,9 @@ fn guard_at_with_lookup(start: usize, end: usize, now: u64, keep: u64, known_onl
         crate::refresh_split::guard_look(true, true);
         crate::refresh_split::holes_shared();
         return Some(Vec::new());
-    } else if keep != 0 && absent_frame() && holes_unlocked() && ask_holes_unlocked(first, last, now, keep) {
-        crate::refresh_split::guard_look(true, true);
-        return Some(Vec::new());
-    } else if guard_clean_shared() && guards_shared().clean.all(first..last) {
+    } else if (keep != 0 && absent_frame() && holes_unlocked() && ask_holes_unlocked(first, last, now, keep))
+        || (guard_clean_shared() && guards_shared().clean.all(first..last))
+    {
         crate::refresh_split::guard_look(true, true);
         return Some(Vec::new());
     }
@@ -10020,7 +10019,7 @@ pub(crate) mod tests {
         const READERS: usize = 4;
         const ROUNDS: u64 = 400;
 
-        assert!(views_count >= 1 && views_count <= 3);
+        assert!((1..=3).contains(&views_count));
         let (section, v0, v1) = two_views(SIZE);
         let v2 = if views_count == 3 {
             // SAFETY: third view of the same fresh pagefile section.
@@ -10256,7 +10255,7 @@ pub(crate) mod tests {
         crate::host::with_steps_lean(mix.steps, || {
             crate::host::with_plan_lean(mix.plan, || {
                 with_answer_lean_for_test(mix.answer_lean, || {
-                    with_guard_answer_lean_for_test(mix.guard_lean, || f())
+                    with_guard_answer_lean_for_test(mix.guard_lean, f)
                 })
             })
         })
@@ -10317,7 +10316,7 @@ pub(crate) mod tests {
                             // SAFETY: 8-byte aligned slot inside our mapped view.
                             unsafe { ptr.write_volatile(val) };
                             expected[b][w].store(val, Ordering::Release);
-                            if seed % 8 == 0 {
+                            if seed.is_multiple_of(8) {
                                 std::thread::yield_now();
                             }
                         }

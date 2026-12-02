@@ -63,6 +63,10 @@ min_max = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # the newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
+# Record and refresh entry points carry their state as plain arguments, and
+# the large command variants stay inline on purpose (no box per command).
+too_many_arguments = "allow"
+large_enum_variant = "allow"
 
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through

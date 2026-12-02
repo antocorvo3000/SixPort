@@ -673,6 +673,7 @@ impl<R: Clone> Carry<R> {
     /// picture in cutscenes with `VICTORY_BUFFERS_STAY=1`) had no such
     /// wait: a list read through unordered access what the list before it
     /// was still writing.
+    #[allow(dead_code)]
     pub(crate) fn list_written(
         &mut self,
         firsts: impl Iterator<Item = (usize, R, u32)>,
@@ -1115,7 +1116,7 @@ mod stage_tests {
 
     #[test]
     fn stages_are_read_from_the_titles_groups() {
-        let mut b = vec![0u8; 40];
+        let mut b = [0u8; 40];
         for (i, w) in [COMPUTE_SHADING, PIXEL_SHADING, ACCESS_WRITES & 0x10, 0x80].iter().enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }

@@ -322,7 +322,7 @@ fn in_place_alone() -> bool {
 }
 
 fn in_place_alone_from(value: Option<&str>) -> bool {
-    value.map_or(true, |v| v.trim() != "0")
+    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// Since the last line: indirect executions with arguments or count in place,
@@ -655,13 +655,9 @@ impl Default for ResolvedSlots {
     }
 }
 
+#[derive(Default)]
 struct HostVbViews([D3D12_VERTEX_BUFFER_VIEW; 32]);
 
-impl Default for HostVbViews {
-    fn default() -> Self {
-        Self([D3D12_VERTEX_BUFFER_VIEW::default(); 32])
-    }
-}
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
@@ -3600,7 +3596,7 @@ impl State {
             (false, pre_changed.unwrap_or_else(|| host.take_changed_with_keys()))
         } else {
             let pass_num = host.next_buffer_pass();
-            let full = pass_num == 0 || (!heap_incremental_pass() && pass_num % 16 == 0);
+            let full = pass_num == 0 || (!heap_incremental_pass() && pass_num.is_multiple_of(16));
             if full {
                 host.clear_buffer_pass_state();
                 let _ = host.take_changed_with_keys();
@@ -3615,7 +3611,7 @@ impl State {
                 }
                 if delta && heap_incremental_pass() {
                     candidates.extend(host.stale_slots_in_shards(heap, Some(pass_num as usize % 16)));
-                } else if pass_num % 16 == 0 {
+                } else if pass_num.is_multiple_of(16) {
                     candidates.extend(host.stale_slots_in_shards(heap, None));
                 }
                 if delta {
@@ -5372,7 +5368,7 @@ impl State {
             let draws: u32 = census.1.values().sum();
             if draws > 0 {
                 let mut rects: Vec<([i32; 4], u32)> = census.1.iter().map(|(r, n)| (*r, *n)).collect();
-                rects.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                rects.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
                 let scissors: Vec<String> = rects
                     .iter()
                     .take(5)

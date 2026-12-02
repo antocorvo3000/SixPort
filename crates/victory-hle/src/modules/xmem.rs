@@ -2692,7 +2692,6 @@ mod tests {
         let mut window = page_window(&a, PAGE + 3, PAGE).expect("one run");
         assert_eq!(window.bytes().len(), PAGE);
         window.bytes().fill(0x5a);
-        drop(window);
         let (second, third) = (page_bytes(a[1]), page_bytes(a[2]));
         assert!(second[..3].iter().all(|&b| b == 0));
         assert!(second[3..].iter().all(|&b| b == 0x5a));
@@ -2982,8 +2981,8 @@ mod tests {
         let ret = XMemVirtualAlloc(base, PAGE, MEM_COMMIT, 0, PAGE_READWRITE);
         assert_eq!(ret, base);
         let after = victory_gpu::title_memory_redundant_snapshot();
-        assert!(after[AlreadyCommitted as usize] >= before[AlreadyCommitted as usize] + 1);
-        assert!(after[SameProtect as usize] >= before[SameProtect as usize] + 1);
+        assert!(after[AlreadyCommitted as usize] > before[AlreadyCommitted as usize]);
+        assert!(after[SameProtect as usize] > before[SameProtect as usize]);
 
         // Changing protection to PAGE_READONLY still takes effect!
         let ret = XMemVirtualAlloc(base, PAGE, MEM_COMMIT, 0, PAGE_READONLY);

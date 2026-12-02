@@ -39,7 +39,7 @@ static COPIED: AtomicU64 = AtomicU64::new(0);
 /// the waiting load the tests still use. Was: a miss is detiled by the store and the
 /// upload copies those bytes. Off, a miss returns nothing and the upload
 /// detiles for itself while the store fills in the background.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn copy_uploads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| copy_uploads_from(std::env::var_os("VICTORY_TEXTURE_STORE_COPY").as_deref()))
@@ -884,7 +884,7 @@ pub fn warm_textures(folder: &Path) -> io::Result<WarmStats> {
 }
 
 fn warm_at(folder: &Path, limit: u64) -> io::Result<WarmStats> {
-    victory_core::ensure_outside_repo(folder).map_err(|error| io::Error::other(error))?;
+    victory_core::ensure_outside_repo(folder).map_err(io::Error::other)?;
     let mut disk = Disk::open(folder, limit)?;
     let pending = pending_dir(&disk.folder);
     let mut stats = WarmStats::default();
@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn prunes_oldest_on_write_and_when_reopened_with_a_lower_limit() {
         let folder = tempfile::tempdir().unwrap();
-        let keys = [b'1', b'2', b'3'].map(|b| blake3::hash(&[b]));
+        let keys = (*b"123").map(|b| blake3::hash(&[b]));
         let body = b"linear pixels";
         let size = HEADER + body.len() as u64;
         let unrelated = folder.path().join("unrelated");

@@ -191,7 +191,7 @@ pub fn ray_shaders() -> bool {
 pub fn translate_ray_probe(container: &[u8]) -> Result<HostShader, ShaderError> {
     if ray_probe_enabled() {
         let _restore = std::mem::replace(&mut RAY_PROBE.get(), true);
-        let r = {
+        {
             struct Reset(bool);
             impl Drop for Reset {
                 fn drop(&mut self) {
@@ -200,8 +200,7 @@ pub fn translate_ray_probe(container: &[u8]) -> Result<HostShader, ShaderError> 
             }
             let _reset = Reset(_restore);
             translate(container)
-        };
-        r
+        }
     } else {
         translate(container)
     }

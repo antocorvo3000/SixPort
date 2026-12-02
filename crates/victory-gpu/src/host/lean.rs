@@ -499,8 +499,8 @@ mod tests {
     /// One 4 KiB page in the randomized model: shader-written bytes and CPU-sent bytes.
     type PageCells = (u64, u64);
 
-    /// Models `Lean` + 4 KiB page compare masks (`CARD_FETCH_PAGES`) + `ahead`
-    /// + `flush_cold` on CPU readbacks/settles over randomized GPU writes, CPU sends,
+    /// Models `Lean` + 4 KiB page compare masks (`CARD_FETCH_PAGES`) + `ahead` +
+    /// `flush_cold` on CPU readbacks/settles over randomized GPU writes, CPU sends,
     /// and landings.
     fn lean_page_model(seed: u64, every: u64, fix_ahead: bool, fix_readback: bool) -> Result<u32, String> {
         const PIECES: usize = 10;

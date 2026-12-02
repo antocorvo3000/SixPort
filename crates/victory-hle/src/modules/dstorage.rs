@@ -1439,7 +1439,6 @@ fn into_destination(
         && let Some(mut window) = runs.window()
     {
         let filled = fill(window.bytes()).map(drop);
-        drop(window);
         // The title maps pages where the card reads them and has them
         // filled afterwards: the GPU side's copies of those addresses
         // learn of the bytes only from this (see the page-run
@@ -2072,7 +2071,7 @@ mod tests {
         assert_eq!(result(array, 0), E_PENDING);
         list[0] = real[0];
         void(queue, 0x30);
-        list[0] = 0; // the title reuses its table after the submit
+        std::hint::black_box(&mut list)[0] = 0; // the title reuses its table after the submit
         assert_eq!(wait(array, 0), S_OK);
         let mapped =
             xmem::XMemVirtualAlloc(std::ptr::null_mut(), PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
@@ -2288,7 +2287,7 @@ mod tests {
             Command::Status(Status { array, index })
         };
         let mk_read = |offset: u64, dst: usize| {
-            let mut r = request(0, dst as *mut c_void, 16, 1usize as *const c_void, offset, 16);
+            let mut r = request(0, dst as *mut c_void, 16, std::ptr::dangling::<c_void>(), offset, 16);
             r.destination_size = 16;
             Command::Read(r, None)
         };

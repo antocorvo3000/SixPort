@@ -2514,6 +2514,7 @@ pub(crate) fn follow_release(this: This) {
 ///   `ID3D12Device::Evict` (`VICTORY_TEXTURE_EVICT_RESIDENCY=1`) or dropping.
 /// - Fallback (`VICTORY_TEXTURE_LRU=0`): legacy sweep requiring unpinned
 ///   COM count == 1 and wall-clock idle time.
+///
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
@@ -4056,6 +4057,7 @@ static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// See [`PLACED_TWINS`].
 #[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
