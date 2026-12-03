@@ -76,6 +76,8 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) caches_radiance: bool,
     #[cfg(windows)]
+    pub(crate) ambient_volume: Option<crate::ambient::Volume>,
+    #[cfg(windows)]
     translated: OnceLock<Result<Translated, String>>,
     #[cfg(windows)]
     legacy: OnceLock<Option<Translated>>,
@@ -144,6 +146,8 @@ impl Shader {
             caches_radiance: bytes
                 .windows(crate::ambient::RADIANCE_PROGRAM.len())
                 .any(|w| w == crate::ambient::RADIANCE_PROGRAM),
+            #[cfg(windows)]
+            ambient_volume: crate::ambient::Volume::from_container(bytes),
             #[cfg(windows)]
             translated: OnceLock::new(),
             #[cfg(windows)]
@@ -1158,6 +1162,12 @@ pub fn warm_device_health() -> anyhow::Result<()> {
     // SAFETY: a plain query on the live host device.
     unsafe { host.device.GetDeviceRemovedReason()? };
     Ok(())
+}
+
+/// Where this process's pipeline time went (the warm's log).
+#[cfg(windows)]
+pub fn library_spent() -> String {
+    library::spent()
 }
 
 /// Persists the successful worker's pipelines in the run's library.

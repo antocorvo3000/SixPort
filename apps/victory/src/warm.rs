@@ -17,7 +17,9 @@ use victory_gpu::pipeline::{self, known};
 
 use crate::progress::{Count, Progress as Report};
 
-const BATCH_SIZE: usize = 200;
+/// Large enough that the threads rarely wait for a batch's last, slowest
+/// pipelines, and a worker's start and library save are paid seldom.
+const BATCH_SIZE: usize = 2000;
 const TIMEOUT: Duration = Duration::from_secs(180);
 const THREADS_ENV: &str = "VICTORY_WARM_THREADS";
 
@@ -121,9 +123,22 @@ pub fn run(
             }
         }
     }
+    // The game's first pipelines first, then the light before the heavy:
+    // light ones compile in milliseconds, all threads together; the heavy
+    // ones take seconds and gigabytes each and the memory gate lets only a
+    // few run at once, so they come last, when nearly all is ready.
+    let weights: Vec<Vec<u64>> = book_dirs
+        .iter()
+        .map(|dir| known::weights(dir).unwrap_or_default())
+        .collect();
+    let weight = |book: usize, n: usize| weights[book].get(n).copied().unwrap_or(u64::MAX);
+    // Tiers that double in weight, each tier book by book: a worker takes
+    // one book, so batches stay whole.
+    let tier = |w: u64| 64 - (w / 4096).leading_zeros();
     todo.sort_by_key(|&(book, n)| {
         let key = books[book][n].as_str();
-        (pack.contains(key), !early.contains(key), book, n)
+        let w = weight(book, n);
+        (pack.contains(key), !early.contains(key), tier(w), book, w, n)
     });
     todo.truncate(limit.unwrap_or(usize::MAX));
     // The whole book (of the keys asked for) in the counts: what is done
@@ -282,18 +297,42 @@ fn check_batch(
     mut run: impl FnMut(&[usize], usize) -> Result<Batch>,
     mut quarantine: impl FnMut(usize, &str) -> Result<()>,
 ) -> Result<Vec<(usize, Outcome)>> {
+    let mut out = Vec::new();
     while !batch.is_empty() {
         let threads_this_run = threads.min(batch.len());
         match run(&batch, threads_this_run)? {
-            Batch::Saved(results) => return Ok(batch.into_iter().zip(results).collect()),
-            Batch::Interrupted { active, reason } if threads_this_run > 1 => {
+            Batch::Saved(results) => {
+                out.extend(batch.into_iter().zip(results));
+                return Ok(out);
+            }
+            Batch::Interrupted { active, reason } if threads_this_run > 1 && !active.is_empty() => {
                 eprintln!(
-                    "parallel warm worker stopped ({reason}); retrying the unsaved batch serially ({} in flight first)",
+                    "parallel warm worker stopped ({reason}); the {} in flight one at a time, then the rest of the batch in parallel again",
                     active.len()
                 );
-                // Even reported successes need replay because the worker
-                // did not confirm the save.
-                batch.sort_by_key(|n| !active.contains(n));
+                // The pipelines in flight, alone: one of them may be what
+                // stopped the worker. The rest, successes included (the
+                // worker did not confirm the save), run again in parallel.
+                let mut flight: Vec<usize> =
+                    batch.iter().copied().filter(|n| active.contains(n)).collect();
+                batch.retain(|n| !active.contains(n));
+                while !flight.is_empty() {
+                    match run(&flight, 1)? {
+                        Batch::Saved(results) => out.extend(flight.drain(..).zip(results)),
+                        Batch::Interrupted { active, reason } => match active.as_slice() {
+                            [n] => {
+                                quarantine(*n, &reason)?;
+                                flight.retain(|index| index != n);
+                            }
+                            [] => bail!("warm worker ended before a complete batch was saved ({reason})"),
+                            _ => bail!("serial warm worker reported several active pipelines"),
+                        },
+                    }
+                }
+            }
+            Batch::Interrupted { active, reason } if threads_this_run > 1 => {
+                eprintln!("parallel warm worker stopped ({reason}) with nothing in flight; retrying the unsaved batch serially");
+                let _ = active;
                 threads = 1;
             }
             Batch::Interrupted { active, reason } => {
@@ -308,7 +347,7 @@ fn check_batch(
             }
         }
     }
-    Ok(Vec::new())
+    Ok(out)
 }
 
 enum State {
@@ -377,6 +416,10 @@ impl Progress {
 
 /// `tell` hears, after each line of the worker, how many pipelines of the batch
 /// have an outcome and which one is being made.
+/// Why a worker was stopped when the machine ran short of memory; its
+/// pipelines in flight are made again one at a time.
+const SHORT: &str = "stopped: the machine was running out of memory";
+
 fn supervise(
     mut child: Child,
     batch: &[usize],
@@ -399,14 +442,19 @@ fn supervise(
             let wait = progress
                 .deadline(last, timeout)
                 .saturating_duration_since(Instant::now());
-            match receive.recv_timeout(wait) {
+            match receive.recv_timeout(wait.min(Duration::from_millis(250))) {
                 Ok(line) => {
                     last = Instant::now();
                     progress.note(&line?, last)?;
                     tell(progress.finished(), progress.active());
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    return Ok(format!("hung for {} s", timeout.as_secs()));
+                    if victory_gpu::memory_short() {
+                        return Ok(SHORT.to_owned());
+                    }
+                    if Instant::now() >= progress.deadline(last, timeout) {
+                        return Ok(format!("hung for {} s", timeout.as_secs()));
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -423,6 +471,9 @@ fn supervise(
             }
             if Instant::now() >= deadline {
                 return Ok(format!("hung for {} s", timeout.as_secs()));
+            }
+            if victory_gpu::memory_short() {
+                return Ok(SHORT.to_owned());
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -449,16 +500,16 @@ fn worker(shaders: &Path, dir: &Path, which: &[usize], threads: usize) -> Result
         .open(dir.join("warm-writer.lock"))
         .context("opening the warm writer lock")?;
     victory_hle::modules::d3d12x::use_shader_cache(PathBuf::from(shaders));
+    let started = Instant::now();
     let book = known::Reader::open(dir, which)?;
     let opened = OnceLock::new();
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
-    let gate = victory_gpu::MemoryGate::default();
     let compile = || -> Result<()> {
         while !stopped.load(Relaxed)
             && let Some(&n) = which.get(next.fetch_add(1, Relaxed))
         {
-            if let Err(error) = compile_pipeline(&book, &opened, &gate, n) {
+            if let Err(error) = compile_pipeline(&book, &opened, n) {
                 stopped.store(true, Relaxed);
                 return Err(error);
             }
@@ -475,16 +526,24 @@ fn worker(shaders: &Path, dir: &Path, which: &[usize], threads: usize) -> Result
         }
         result
     })?;
+    let saving = Instant::now();
     if opened.get().is_some() {
         pipeline::save_warmed_pipelines()?;
     }
+    eprintln!(
+        "warm worker: {} pipelines, {} threads, {:.1} s; {}; library save {:.1} s",
+        which.len(),
+        threads,
+        started.elapsed().as_secs_f64(),
+        victory_gpu::pipeline::library_spent(),
+        saving.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
 fn compile_pipeline(
     book: &known::Reader,
     opened: &OnceLock<Result<(), String>>,
-    gate: &victory_gpu::MemoryGate,
     n: usize,
 ) -> Result<()> {
     let Some(pipeline) = book.pipeline(n) else {
@@ -502,10 +561,8 @@ fn compile_pipeline(
     {
         bail!("{error}");
     }
-    let pass = gate.enter();
     tell("at", n)?;
     let made = pipeline.make();
-    drop(pass);
     pipeline::warm_device_health()?;
     match made {
         Ok(()) => tell("ready", n)?,

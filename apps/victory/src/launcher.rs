@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 
 /// What the launcher reads from its own folder. None of it comes from the
-/// game: the script, the project's logo, the title font with its licence
+/// game: the script, the project's logo and default background, the title font with its licence
 /// (OFL) and the list of pipelines the AMD driver must not be given.
 const FILES: &[(&str, &[u8])] = &[
     (
@@ -20,6 +20,10 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/launcher.ps1"),
     ),
     ("logo.png", include_bytes!("../../../docs/logo.png")),
+    (
+        "background-default.jpg",
+        include_bytes!("../../../docs/background.jpg"),
+    ),
     (
         "KaushanScript-Regular.ttf",
         include_bytes!("../../../fonts/KaushanScript-Regular.ttf"),

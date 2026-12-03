@@ -5198,8 +5198,7 @@ impl State {
         }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.dispatched(p);
-        // The least indirect light (or the reflections held to it) right
-        // after the program that resolves it; our pass binds its own state.
+        // Ambient fixes follow their writers and bind their own state.
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && self.ambient(list, p)
         {
@@ -5621,14 +5620,10 @@ impl State {
     }
 
     /// After a dispatch of `p`: the least indirect light, if it is the
-    /// program that resolves that (or the reflections, held to it, or the
-    /// visible surface radiance kept when `VICTORY_AMBIENT_GI=1`).
+    /// program that resolves that, captures surface radiance, or writes
+    /// reflections or one of the lighting volumes.
     fn ambient(&self, list: &HostList, p: &crate::pipeline::host::HostPipeline) -> bool {
-        let Some(stage) = p.stages.first().filter(|s| {
-            s.shader.resolves_light
-                || s.shader.ends_reflections
-                || (crate::ambient::gi_on() && s.shader.caches_radiance)
-        }) else {
+        let Some(stage) = p.stages.first() else {
             return false;
         };
         let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
@@ -5642,7 +5637,22 @@ impl State {
             };
             crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
         };
+        if let Some(volume) = stage.shader.ambient_volume {
+            let Some(multiple) = volume.multiple() else { return false };
+            return match view(ResourceType::Uav, volume.output()) {
+                Some(View::Unordered(r, _, desc)) if r != 0 => {
+                    crate::ambient::bound_volume(list, volume, r as This, desc.as_ref(), multiple)
+                }
+                _ => {
+                    once!(?volume, "no ambient volume bound: missing output UAV");
+                    false
+                }
+            };
+        }
         if stage.shader.caches_radiance {
+            if !crate::ambient::gi_on() && !crate::ambient::volumes_on() {
+                return false;
+            }
             return match view(ResourceType::Uav, crate::ambient::RADIANCE) {
                 Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::keep(list, r as This),
                 _ => false,
@@ -5670,6 +5680,9 @@ impl State {
             });
         }
         if !stage.shader.resolves_light {
+            if !stage.shader.ends_reflections {
+                return false;
+            }
             // The reflections, held to the light around.
             return match view(ResourceType::Uav, crate::ambient::REFLECTIONS) {
                 Some(View::Unordered(r, ..)) if r != 0 => crate::ambient::hold(list, r as This),

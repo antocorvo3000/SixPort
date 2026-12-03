@@ -566,6 +566,36 @@ pub fn keys(dir: &Path) -> io::Result<Vec<String>> {
     Ok(all)
 }
 
+/// Each pipeline's weight in book order: the bytes of the title shaders it
+/// is made of. The driver's compile time and memory grow with a program's
+/// size, so the warm makes the light ones first, all together, and leaves
+/// the heavy ones, which memory lets run only a few at a time, to the end.
+pub fn weights(dir: &Path) -> io::Result<Vec<u64>> {
+    let mut sizes = HashMap::new();
+    walk_shaders(dir, |hash, _, len| {
+        sizes.insert(hash, u64::from(len));
+    })?;
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, entry| all.push(entry_weight(entry, &sizes)))?;
+    Ok(all)
+}
+
+fn entry_weight(entry: &[u8], sizes: &HashMap<[u8; 32], u64>) -> u64 {
+    let Some((&count, mut rest)) = entry.get(16..).and_then(<[u8]>::split_first) else {
+        return u64::MAX;
+    };
+    let mut weight = 0u64;
+    for _ in 0..count {
+        let Some((head, after)) = rest.split_first_chunk::<33>() else {
+            return u64::MAX;
+        };
+        rest = after;
+        let hash: [u8; 32] = head[1..].try_into().unwrap_or([0; 32]);
+        weight = weight.saturating_add(sizes.get(&hash).copied().unwrap_or(0));
+    }
+    weight
+}
+
 fn entry_key(entry: &[u8]) -> String {
     entry[..16].iter().map(|b| format!("{b:02x}")).collect()
 }

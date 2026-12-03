@@ -16,6 +16,10 @@
 //! stand-in steps aside automatically (`VICTORY_AMBIENT=off` behavior) so the
 //! title's resolve output is used.
 //! shortcut: the same light everywhere, from everywhere; gone once rays run.
+//!
+//! `VICTORY_AMBIENT_AIR` and `VICTORY_AMBIENT_ALPHA` cap the fog and
+//! translucent lighting volumes at a multiple of captured surface radiance.
+//! Each bound is disabled when its setting is unset or zero.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -37,6 +41,57 @@ pub(crate) const RADIANCE_PROGRAM: &[u8] = b"CS_CacheScreenSpaceRadiance";
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 /// Where visible surface radiance is written (`CS_CacheScreenSpaceRadiance`).
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+
+/// The last writers of the two RGB lighting volumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Volume {
+    Air,
+    Alpha,
+}
+
+impl Volume {
+    pub(crate) fn from_container(bytes: &[u8]) -> Option<Self> {
+        [
+            (b"CS_AccumulateLocalLightInscatteringVolume".as_slice(), Self::Air),
+            (b"CS_SpatialFilterAlpha".as_slice(), Self::Alpha),
+        ]
+        .into_iter()
+        .find_map(|(name, role)| memchr::memmem::find(bytes, name).map(|_| role))
+    }
+
+    /// Root table slot and offset in DWORDs. The alpha direction has its own UAV.
+    pub(crate) fn output(self) -> (u8, u32) {
+        match self {
+            Self::Air => (1, 32),
+            Self::Alpha => (1, 24),
+        }
+    }
+
+    fn switch(self) -> &'static str {
+        match self {
+            Self::Air => "VICTORY_AMBIENT_AIR",
+            Self::Alpha => "VICTORY_AMBIENT_ALPHA",
+        }
+    }
+
+    pub(crate) fn multiple(self) -> Option<f32> {
+        static AIR: OnceLock<Option<f32>> = OnceLock::new();
+        static ALPHA: OnceLock<Option<f32>> = OnceLock::new();
+        let setting = match self {
+            Self::Air => &AIR,
+            Self::Alpha => &ALPHA,
+        };
+        *setting.get_or_init(|| parse_multiple(std::env::var(self.switch()).ok().as_deref()))
+    }
+}
+
+fn parse_multiple(value: Option<&str>) -> Option<f32> {
+    value?.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0)
+}
+
+pub(crate) fn volumes_on() -> bool {
+    Volume::Air.multiple().is_some() || Volume::Alpha.multiple().is_some()
+}
 
 fn gi_enabled_from(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
@@ -396,9 +451,15 @@ const GI_SOURCE: &str = r#"
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
-    float level; float unused_c; float strength; float radius;
+    float level;
+#ifdef VOLUME
+    uint volume_depth;
+#else
+    float has_depth;
+#endif
+    float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float unused_air; float reflect_cap;
+    float follow; float most; float volume_cap; float reflect_cap;
     float once;
 };
 Texture2D<float> depth : register(t0);
@@ -510,6 +571,37 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+    if (at0 == 0) points[PX * PY * 3] = has_depth;
+}
+#endif
+
+#ifdef VOLUME
+RWTexture3D<float3> volume : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void bound_volume(uint3 at : SV_DispatchThreadID) {
+    if (any(at >= uint3(width, height, volume_depth))) return;
+
+    float3 rgb = volume[at];
+    if (any((asuint(rgb) & 0x7f800000u) == 0x7f800000u)) {
+        volume[at] = 0.0;
+        return;
+    }
+    float4 mean = cells[CELLS];
+    if (mean.a <= 0.0) return;
+    float2 uv = (float2(at.xy) + 0.5) / float2(width, height);
+    uint2 tile = min(uint2(uv * float2(CX, CY)), uint2(CX - 1, CY - 1));
+    float3 local = cells[tile.y * CX + tile.x].rgb;
+    if (points[PX * PY * 3].w > 0.0) {
+        uint2 q = min(uint2(uv * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint p = (q.y * PX + q.x) * 3;
+        local = float3(points[p].w, points[p + 1].w, points[p + 2].w);
+    }
+    // Near the eye use the running mean. Farther away give more weight to
+    // radiance along the view ray, so bright outdoor views can stay bright.
+    float cap = volume_cap * lerp(dot(mean.rgb, LUMA), dot(local, LUMA), float(at.z) / float(volume_depth));
+    float luminance = dot(rgb, LUMA);
+    if (luminance > cap) volume[at] = rgb * (cap / luminance);
 }
 #endif
 
@@ -625,7 +717,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+// Three float4s per point plus a GPU-written flag that the gather has run.
+const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -647,6 +740,7 @@ struct GiPass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    volume: OnceLock<Option<ID3D12PipelineState>>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     views: ID3D12DescriptorHeap,
@@ -808,6 +902,7 @@ fn make_gi(device: &ID3D12Device) -> windows::core::Result<GiPass> {
         gather,
         raise,
         reflect,
+        volume: OnceLock::new(),
         cells: uav_buffer_on(device, CELL_BYTES)?,
         points: uav_buffer_on(device, POINT_BYTES)?,
         views,
@@ -899,6 +994,23 @@ impl GiPass {
         depth: Option<(&ID3D12Resource, DXGI_FORMAT)>,
         constants: &[u32; 13],
     ) {
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: uav_format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        self.bind_views(device, list, uav, &desc, depth, constants);
+    }
+
+    fn bind_views(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        uav: &ID3D12Resource,
+        desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        depth: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+        constants: &[u32; 13],
+    ) {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % SLOTS * 2;
         // SAFETY: `self.views` is shader-visible and holds `SLOTS * 2` descriptors;
         // `uav`, `depth`, `self.cells`, and `self.points` are kept live by the caller.
@@ -908,12 +1020,7 @@ impl GiPass {
             let at = D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: cpu.ptr + (slot * self.step) as usize,
             };
-            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: uav_format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            device.CreateUnorderedAccessView(uav, None::<&ID3D12Resource>, Some(&uav_desc), at);
+            device.CreateUnorderedAccessView(uav, None::<&ID3D12Resource>, Some(desc), at);
 
             let (depth_res, depth_fmt) = match depth {
                 Some((res, fmt)) => (Some(res), fmt),
@@ -1019,7 +1126,8 @@ impl GiPass {
         }
         let w = d.Width as u32;
         let h = d.Height;
-        let constants = gi_constants(level, w, h, shade_params, 0.0, once);
+        let mut constants = gi_constants(level, w, h, shade_params, 0.0, once);
+        constants[1] = if depth_view.is_some() { 1.0f32 } else { 0.0 }.to_bits();
         barrier();
         self.bind_slot(device, list, light, DXGI_FORMAT_R32_UINT, depth_view, &constants);
         // SAFETY: open compute list with valid root signature, heaps, and resources.
@@ -1072,13 +1180,13 @@ impl GiPass {
     }
 }
 
-/// Captures visible surface radiance (`CS_CacheScreenSpaceRadiance`) into the
-/// GI cell buffer when `VICTORY_AMBIENT_GI=1`.
+/// Captures visible surface radiance for ambient GI and the volume bounds.
 pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
-    if !gi_on() {
+    let gi_enabled = gi_on();
+    if !(gi_enabled && level().is_some() || volumes_on()) {
         return false;
     }
-    let (Some(_level), Some(host), Some(gi)) = (level(), host(), gi_pass()) else {
+    let (Some(host), Some(gi)) = (host(), gi_pass()) else {
         return false;
     };
     let Some(radiance) = crate::resource::host_resource(radiance) else {
@@ -1093,7 +1201,7 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         list.keep(radiance);
         list.keep(&gi.cells);
         list.keep(&gi.points);
-        let ran = gi.record_keep(&host.device, &list.list, radiance, uav_format, once_on(), || {
+        let ran = gi.record_keep(&host.device, &list.list, radiance, uav_format, gi_enabled && once_on(), || {
             uav_barrier(list);
         });
         if ran {
@@ -1103,12 +1211,135 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
                     width = d.Width,
                     height = d.Height,
                     format = d.Format.0,
-                    "ambient GI: captured surface radiance"
+                    "ambient light: captured surface radiance"
                 );
             });
         }
         ran
     })
+}
+
+fn volume_view(
+    resource: &D3D12_RESOURCE_DESC,
+    view: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> Option<(D3D12_UNORDERED_ACCESS_VIEW_DESC, [u32; 3])> {
+    if resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        || resource.Format != DXGI_FORMAT_R11G11B10_FLOAT
+        || !resource.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
+        return None;
+    }
+    let view = view.unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: resource.Format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_UAV {
+                WSize: u32::MAX,
+                ..Default::default()
+            },
+        },
+    });
+    if view.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE3D || view.Format != resource.Format {
+        return None;
+    }
+    // SAFETY: the dimension selects this union member.
+    let slice = unsafe { view.Anonymous.Texture3D };
+    if slice.MipSlice >= u32::from(resource.MipLevels) {
+        return None;
+    }
+    let width = ((resource.Width as u32) >> slice.MipSlice).max(1);
+    let height = (resource.Height >> slice.MipSlice).max(1);
+    let depth = (u32::from(resource.DepthOrArraySize) >> slice.MipSlice).max(1);
+    let remaining = depth.checked_sub(slice.FirstWSlice)?;
+    let count = if slice.WSize == u32::MAX { remaining } else { slice.WSize };
+    (count != 0 && count <= remaining).then_some((view, [width, height, count]))
+}
+
+fn volume_groups([width, height, depth]: [u32; 3]) -> [u32; 3] {
+    [width.div_ceil(8), height.div_ceil(8), depth.div_ceil(2)]
+}
+
+fn volume_constants(multiple: f32, [width, height, depth]: [u32; 3]) -> [u32; 13] {
+    let mut constants = [0; 13];
+    constants[1] = depth;
+    constants[6] = width;
+    constants[7] = height;
+    constants[10] = multiple.to_bits();
+    constants
+}
+
+fn compile_volume() -> windows::core::Result<Vec<u8>> {
+    compile_shader(&format!("#define VOLUME\n{GI_SOURCE}"), s!("ambient_volume"), s!("bound_volume"))
+}
+
+/// Clamp the RGB UAV the title just wrote, using the local radiance estimate.
+pub(crate) fn bound_volume(
+    list: &HostList,
+    role: Volume,
+    image: This,
+    view: Option<&[u32; 10]>,
+    multiple: f32,
+) -> bool {
+    let (Some(host), Some(image)) = (host(), crate::resource::host_resource(image)) else {
+        return false;
+    };
+    // SAFETY: a live resource.
+    let desc = unsafe { image.GetDesc() };
+    let Some((view, size)) = volume_view(&desc, view.map(crate::descriptor::host::uav_desc)) else {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(?role, format = desc.Format.0, "no ambient volume bound: expected an RGB 3D UAV");
+        });
+        return false;
+    };
+    let Some(gi) = gi_pass() else { return false };
+    let Some(pso) = gi.volume.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            ..Default::default()
+        };
+        // SAFETY: the feature selector matches the supplied structure.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }.ok()?;
+        let needed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+        if !support.Support2.contains(needed) {
+            tracing::warn!("no ambient volume bound: RGB UAV needs typed loads and stores");
+            return None;
+        }
+        compile_volume()
+            .and_then(|code| create_compute_pso(&host.device, &gi.root, &code))
+            .inspect_err(|e| tracing::warn!(error = %e, "no ambient volume bound"))
+            .ok()
+    }) else {
+        return false;
+    };
+    static AIR: std::sync::Once = std::sync::Once::new();
+    static ALPHA: std::sync::Once = std::sync::Once::new();
+    let first = match role {
+        Volume::Air => &AIR,
+        Volume::Alpha => &ALPHA,
+    };
+    first.call_once(|| tracing::info!(?role, ?size, multiple, "ambient volume bound"));
+    list.clock_span(crate::host::card_clock::Kind::Ambient, || {
+        list.keep(image);
+        list.keep(&gi.cells);
+        list.keep(&gi.points);
+        uav_barrier(list);
+        gi.bind_views(&host.device, &list.list, image, &view, None, &volume_constants(multiple, size));
+        let [x, y, z] = volume_groups(size);
+        // SAFETY: open compute list with the writer's UAV and the radiance buffers bound.
+        unsafe {
+            list.list.SetPipelineState(pso);
+            list.list.Dispatch(x, y, z);
+        }
+        uav_barrier(list);
+    });
+    true
 }
 
 /// Raises what `light` holds to the floor, in `list`, after the program that
@@ -1369,6 +1600,78 @@ mod tests {
         assert!(!gi_enabled_from(Some("off")));
         assert!(gi_enabled_from(Some("1")));
         assert!(gi_enabled_from(Some(" 1 ")));
+    }
+
+    #[test]
+    fn volume_roles_follow_only_the_last_writers() {
+        assert_eq!(
+            Volume::from_container(b"_CS_AccumulateLocalLightInscatteringVolume_Wrapped"),
+            Some(Volume::Air),
+        );
+        assert_eq!(
+            Volume::from_container(b"..CS_SpatialFilterAlpha_Wrapped.."),
+            Some(Volume::Alpha),
+        );
+        for other in [
+            b"CS_GatherAlphaVBuffer".as_slice(),
+            b"CS_ShadeAlpha".as_slice(),
+            b"CS_VarianceFilterAlpha".as_slice(),
+            RADIANCE_PROGRAM,
+            PROGRAM,
+        ] {
+            assert_eq!(Volume::from_container(other), None);
+        }
+        assert_eq!(Volume::Air.output(), (1, 32));
+        assert_eq!(Volume::Alpha.output(), (1, 24));
+    }
+
+    #[test]
+    fn volume_bound_parameters() {
+        assert_eq!(Volume::Air.switch(), "VICTORY_AMBIENT_AIR");
+        assert_eq!(Volume::Alpha.switch(), "VICTORY_AMBIENT_ALPHA");
+        assert_eq!(parse_multiple(Some(" 1.5 ")), Some(1.5));
+        assert_eq!(parse_multiple(Some("4")), Some(4.0));
+        for disabled in [None, Some(""), Some("0"), Some("-1"), Some("NaN"), Some("inf"), Some("off")] {
+            assert_eq!(parse_multiple(disabled), None);
+        }
+        let resource = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Width: 37,
+            Height: 19,
+            DepthOrArraySize: 31,
+            MipLevels: 2,
+            ..Default::default()
+        };
+        let (mut view, size) = volume_view(&resource, None).unwrap();
+        assert_eq!(size, [37, 19, 31]);
+        assert_eq!(volume_groups(size), [5, 3, 16]);
+        assert_eq!(volume_constants(1.5, size)[10], 1.5f32.to_bits());
+        view.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+            MipSlice: 1,
+            FirstWSlice: 10,
+            WSize: 5,
+        };
+        let (view, size) = volume_view(&resource, Some(view)).unwrap();
+        assert_eq!(size, [18, 9, 5]);
+        assert_eq!(volume_groups(size), [3, 2, 3]);
+        let constants = volume_constants(4.0, size);
+        assert_eq!(constants[10], 4.0f32.to_bits());
+        assert_eq!([constants[6], constants[7], constants[1]], size);
+        // SAFETY: this is the 3D view returned above.
+        assert_eq!(unsafe { view.Anonymous.Texture3D.FirstWSlice }, 10);
+        assert!(volume_view(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_UINT, ..resource }, None).is_none());
+    }
+
+    #[test]
+    fn volume_bound_builds() {
+        let code = compile_volume().expect("the volume bound shader");
+        assert!(!code.is_empty());
+        if let Some(device) = crate::inplace::tests::warp() {
+            let gi = make_gi(&device).expect("the ambient GI root signature");
+            create_compute_pso(&device, &gi.root, &code).expect("the volume bound pipeline");
+        }
     }
 
     fn unpack_rgb9e5(v: u32) -> [f32; 3] {

@@ -429,7 +429,10 @@ unsafe impl Sync for Library {}
 /// Warm also uses it to keep a second compiler from trying to store the
 /// same name before the first one finishes. Names share 64 locks.
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    // Many locks: the warm holds one through a whole compile, and with 64
+    // two threads met on a lock that was not their name's a third of their
+    // time (2,000 heavy pipelines, 18 threads: 1,087 s of 3,100 waiting).
+    static LOADING: [Mutex<()>; 4096] = [const { Mutex::new(()) }; 4096];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -617,6 +620,21 @@ pub(super) fn compile_refused() -> bool {
     LOAD_ONLY.with(std::cell::Cell::get) && !make_slow()
 }
 
+/// Microseconds this process spent, summed over threads: waiting for the
+/// name's lock, loading from the library, waiting at the memory gate,
+/// making, storing; then the number of pipelines made and stored.
+static SPENT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Where this process's pipeline time went, for the warm's log.
+pub fn spent() -> String {
+    let s: Vec<u64> = SPENT.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+    let ms = |v: u64| v as f64 / 1000.0;
+    format!(
+        "thread time: name lock {:.0} ms, library load {:.0} ms, memory gate {:.0} ms, make {:.0} ms, store {:.0} ms; {} made",
+        ms(s[0]), ms(s[1]), ms(s[2]), ms(s[3]), ms(s[4]), s[5]
+    )
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -630,15 +648,19 @@ pub(crate) fn pipeline(
             return Err(windows::Win32::Foundation::E_ABORT.into());
         }
         MADE.fetch_add(1, Ordering::Relaxed);
+        let _memory = crate::offline::compile_gate().enter();
         return create();
     };
     let began = std::time::Instant::now();
     let name_lock = same_name(name);
+    SPENT[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let t = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    SPENT[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     let warming = WARMING.load(Ordering::Relaxed);
     let _warm_name = warming.then_some(name_lock);
     // The load read the library's file (see `trim`).
@@ -664,8 +686,14 @@ pub(crate) fn pipeline(
     }
     // Independent pipelines can compile together.
     let pso = {
+        let t = std::time::Instant::now();
+        let _memory = crate::offline::compile_gate().enter();
+        SPENT[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let t = std::time::Instant::now();
         let _call = call("make", name);
-        create()?
+        let made = create();
+        SPENT[3].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        made?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -681,11 +709,14 @@ pub(crate) fn pipeline(
         defer_store(library, wide, pso.clone());
         return Ok(pso);
     }
+    let t = std::time::Instant::now();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
+    SPENT[4].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    SPENT[5].fetch_add(1, Ordering::Relaxed);
     if stored.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
     } else if warming {

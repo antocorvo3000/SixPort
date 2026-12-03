@@ -44,8 +44,13 @@ in the same exceptions.
 Script, published under the SIL Open Font License 1.1 (its text in
 `fonts/OFL.txt`); nothing from the game (owner's decision, 2026-12-02). It is
 a binary file, so it is listed in the same exceptions. Both are built into
-`victory.exe` for the launcher. The launcher's background picture is the
-player's own and is never committed.
+`victory.exe` for the launcher.
+
+`docs/background.jpg` is the launcher's default background: the owner's own
+artwork, a street at sunset, nothing from the game (owner's decision,
+2026-12-03). It is built into `victory.exe` as well. A player's own picture
+(`background.jpg` next to the executable or the launcher) is used before it
+and is never committed.
 
 ## Where data lives
 

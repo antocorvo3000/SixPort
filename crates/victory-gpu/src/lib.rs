@@ -40,7 +40,7 @@ mod host;
 #[cfg(windows)]
 mod offline;
 #[cfg(windows)]
-pub use offline::{MemoryGate, pipeline_threads, warm_threads};
+pub use offline::{MemoryGate, compile_gate, memory_short, pipeline_threads, warm_threads};
 mod copyback;
 #[cfg(windows)]
 mod indirect;

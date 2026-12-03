@@ -1,4 +1,4 @@
-﻿# Launcher: a window before the game with the logo and one button, GIOCA, that prepares everything
+# Launcher: a window before the game with the logo and one button, GIOCA, that prepares everything
 # (shaders, textures, pipelines) in a window of its own and starts the game. The gear opens the
 # Settings: the game folder (shaders.rpf and the game's executable) and the resolution the scene is
 # drawn at (the picture always goes out at 4K, menus and text drawn at 4K by the title itself).
@@ -171,10 +171,17 @@ function Get-BuildStamp {
 }
 
 # ---------------------------------------------------------------------------------------------------
-# The look: the player's own picture (next to VIPort.exe or the launcher, never in the repository; else a
-# drawn sunset) and the logo, dark translucent purple panels, sunset pink to orange.
+# The look: the player's own picture (background.jpg or .png next to VIPort.exe or the launcher, never
+# in the repository), else the project's default background (background-default.jpg, written next to the
+# launcher by VIPort.exe; docs\background.jpg in the repository), else a drawn sunset; and the logo, dark
+# translucent purple panels, sunset pink to orange.
 $picturePath = foreach ($d in @($ExeDir, $here)) {
     if ($d) { foreach ($n in 'background.jpg', 'background.png') { $p = Join-Path $d $n; if (Test-Path -LiteralPath $p) { $p } } }
+}
+if (-not $picturePath) {
+    $picturePath = foreach ($p in @((Join-Path $here 'background-default.jpg'), (Join-Path $here '..\docs\background.jpg'))) {
+        if (Test-Path -LiteralPath $p) { $p }
+    }
 }
 $picturePath = $picturePath | Select-Object -First 1
 # The sunset drawn when there is no picture: the sky from deep violet through pink to orange, a low
